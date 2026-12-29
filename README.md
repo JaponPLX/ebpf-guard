@@ -1,6 +1,23 @@
 # ebpf-guard
 
-Plataforma de defensa en tiempo de ejecución para Linux y contenedores con **multi-sensores eBPF**, **bloqueo en kernel (`bpf_send_signal`)**, **correlación de incidentes Kill-Chain**, **FIM SHA-256**, **Threat Intel IOC**, **SOAR playbooks**, **grafo de topología en vivo**, **matriz MITRE ATT&CK**, **Consola Web SOC** y **App de Escritorio PySide6 con bandeja del sistema**.
+[![Pruebas](https://github.com/JaponPLX/ebpf-guard/actions/workflows/tests.yml/badge.svg)](https://github.com/JaponPLX/ebpf-guard/actions/workflows/tests.yml)
+
+Vigila un equipo Linux y sus contenedores en tiempo real, avisa cuando algo parece un ataque y lo explica en lenguaje sencillo.
+
+![Consola web con una alerta explicada](docs/consola.png)
+
+*Datos de una simulación.*
+
+- **Detecta** consolas abiertas por un servicio web, robo de credenciales, escalada de privilegios, programas ocultos en memoria y cifrado masivo de archivos.
+- **Responde** cerrando, congelando o aislando el programa. Antes ofrece un simulacro que solo anota lo que habría hecho.
+- **Funciona** con eBPF en el kernel (C) y un motor en Python con SQLite, API REST, eventos en vivo y consola web sin frameworks.
+- **Se prueba** en cada cambio: pruebas unitarias en tres versiones de Python, carga del sensor en un kernel real e instalación del paquete `.deb`.
+
+**In English:** Real-time security monitoring for Linux hosts and containers. An eBPF sensor (C) feeds a Python engine that detects, explains and can stop suspicious processes, with a web console, REST API and packages for Debian and Arch.
+
+**Estado:** proyecto personal; no se ha usado en servidores de producción. Los límites conocidos están en cada sección.
+
+**Licencia:** el código se publica para que se pueda leer. No tiene licencia de uso: todos los derechos reservados.
 
 ## Capacidades principales
 - **Multi-sensores eBPF (`ebpf_guard/sensors/ebpf_bcc.py`)**: `execve` (con bloqueo en kernel opcional mediante mapas BPF y `bpf_send_signal(SIGKILL)`), `openat`, `connect`, `setuid` (`priv_esc`), `ptrace` (inyección) y `memfd_create` (ejecución fileless en RAM).
@@ -82,7 +99,7 @@ dentro de `settings.webhooks`. Las alertas salen en formato CEF, que Splunk, Sen
 - `deploy/k8s/daemonset.yaml`: un agente por nodo + Service para la consola.
   Aun no probado en un cluster real: revisalo antes de usarlo en produccion.
 
-## Funciones para vender: lo que hay y sus limites
+## Funciones y sus limites
 
 ### Modo Simulacro (dry-run)
 `--dry-run` (o "Simulacro" en la consola) evalua todo como en `enforce`, pero **no toca ningun proceso**: anota en cada alerta
@@ -91,7 +108,7 @@ Si el bloqueo en kernel (`--kernel-enforce`) ya estaba cargado, sigue actuando: 
 
 ### Donde actua el modo `enforce`
 - `settings.enforce_scope: containers` (por defecto): en contenedores mata o pausa; en el **host** solo alerta y la accion queda como `host_protected`.
-  Con `all` tambien actua en el host. `host_enforce_rules` lista las reglas que actuan en el host aunque el ambito sea `containers` (por defecto, `cryptominer_process`).
+  Con `all` tambien actua en el host. `host_enforce_rules` lista las reglas que actuan en el host aunque el ambito sea `containers` (por defecto, `cryptominer_process` y `ransomware_behavior`).
   Los limites de agentes de IA y las acciones manuales del operador siempre actuan.
 - `settings.relax_user_session: true`: en una sesion de usuario (`user.slice`: terminal, escritorio, SSH) no se alerta por `sudo`, `su` o `curl`,
   y `gdb` o un editor que abre una shell se registran con severidad `low`. Limite: un servicio lanzado a mano desde una terminal cuenta como sesion de usuario.
@@ -344,7 +361,7 @@ Tambien esta el boton "Informe semanal (PDF)" en la consola.
 ```bash
 .venv/bin/python -m unittest discover -s tests
 ```
-Tienen que salir 131 pruebas y `OK` al final.
+Tiene que salir `OK` al final.
 
 ### Si alguna prueba no genera alerta
 No lo fuerces: anota que hiciste, que salio en la consola y en que paso te quedaste,
@@ -358,5 +375,4 @@ y revisalo antes de seguir. Una prueba que no genera alerta es informacion, no u
   estadisticas y el stream SSE; **no** cubre la auditoria (`/api/audit`, solo admin), la politica/reglas/baselines/FIM/feeds ni los
   perfiles de agentes de IA, que siguen siendo globales. El token legacy `--token` solo ve lo local y sin autenticacion se ve todo.
 - El sensor eBPF real, el bloqueo por iptables y el aislamiento no se han probado
-  en un servidor de un cliente de verdad: esta guia es para probarlos tu primero,
-  en una maquina desechable, antes de ofrecer pilotos.
+  en un servidor de produccion: esta guia es para probarlos primero en una maquina desechable.
