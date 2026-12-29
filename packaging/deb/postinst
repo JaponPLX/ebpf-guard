@@ -1,0 +1,11 @@
+#!/bin/sh
+set -e
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload
+    [ -z "$2" ] || systemctl try-restart ebpf-guard
+fi
+if [ -z "$2" ]; then
+    echo "Para que arranque solo:   sudo systemctl enable --now ebpf-guard"
+    echo "Consola:                  http://127.0.0.1:8765"
+    echo "Tu clave de entrada:      sudo cat /etc/ebpf-guard/admin-token"
+fi

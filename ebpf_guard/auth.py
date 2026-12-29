@@ -80,6 +80,7 @@ class AuthManager:
                 users.append({
                     "name": str(u["name"]), "role": u["role"],
                     "token_sha256": str(u["token_sha256"]), "tenant": str(u.get("tenant", "")),
+                    **({"local": True} if u.get("local") is True else {}),
                 })
         self._users = users
         self._mtime = mtime
@@ -99,8 +100,11 @@ class AuthManager:
             self._reload()
             return [{"name": u["name"], "role": u["role"], "tenant": u.get("tenant", "")} for u in self._users]
 
-    def add_user(self, name: str, role: str, tenant: str = "") -> str:
-        """Crea el usuario y devuelve su token (solo se muestra esta vez)."""
+    def add_user(self, name: str, role: str, tenant: str = "", local: bool = False) -> str:
+        """Crea el usuario y devuelve su token (solo se muestra esta vez).
+
+        local: operador de este equipo; ve lo mismo que --token (las alertas locales, no las de otros clientes).
+        """
         if not self.users_path:
             raise ValueError("Se requiere una ruta de archivo de usuarios.")
         if not _NAME_RE.match(name):
@@ -112,7 +116,8 @@ class AuthManager:
             if any(u["name"] == name for u in self._users):
                 raise ValueError(f"El usuario '{name}' ya existe.")
             token = secrets.token_urlsafe(32)
-            self._users.append({"name": name, "role": role, "token_sha256": hash_token(token), "tenant": tenant})
+            self._users.append({"name": name, "role": role, "token_sha256": hash_token(token), "tenant": tenant,
+                                **({"local": True} if local else {})})
             self._save()
             return token
 
@@ -134,10 +139,11 @@ class AuthManager:
         with self._lock:
             self._reload()
             if self._legacy_hash and hmac.compare_digest(digest, self._legacy_hash):
-                found = {"name": "admin-token", "role": "admin", "tenant": ""}
+                found = {"name": "admin-token", "role": "admin", "tenant": "", "local": True}
             for u in self._users:
                 if hmac.compare_digest(digest, u["token_sha256"]):
-                    found = {"name": u["name"], "role": u["role"], "tenant": u.get("tenant", "")}
+                    found = {"name": u["name"], "role": u["role"], "tenant": u.get("tenant", ""),
+                             **({"local": True} if u.get("local") else {})}
         return found
 
     # ---- limite de intentos fallidos (anti fuerza bruta) ----

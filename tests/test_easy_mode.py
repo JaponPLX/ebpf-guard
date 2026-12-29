@@ -7,6 +7,7 @@ import struct
 import tempfile
 import threading
 import unittest
+import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
@@ -17,6 +18,7 @@ from ebpf_guard import ai_triage, service
 from ebpf_guard.engine import GuardEngine
 from ebpf_guard.explain import explain_alert
 from ebpf_guard.policy import NEVER_SILENCED
+from ebpf_guard.server.api import start_server_background
 from ebpf_guard.sensors.dns import DnsWatcher, parse_dns
 
 ME = os.getpid()
@@ -145,6 +147,18 @@ class ReadinessTests(EngineCase):
         self.assertLess(self.engine.readiness()["days"], 1)
 
 
+class EbpfExecTests(EngineCase):
+    def test_touching_tmp_from_a_shell_is_not_running_from_tmp(self):
+        self.assertEqual(self.emit(pcomm="systemd", comm="bash", fname="/usr/bin/rm", args="rm /tmp/x"), [])
+        rules = {a["rule"] for a in self.emit(pcomm="systemd", comm="bash", fname="/usr/bin/python3", args="python3 /tmp/x.py")}
+        self.assertIn("temp_or_memfd_exec", rules)
+
+    def test_policy_changes_apply_to_the_next_event(self):
+        self.assertTrue(self.emit())
+        self.engine.policy.set_rule_enabled("service_spawned_shell", False)
+        self.assertEqual(self.emit(), [])
+
+
 class RansomwareRuleTests(EngineCase):
     def test_trusted_tools_only_on_host_by_exact_path(self):
         gzip = dict(sensor="files", pcomm="bash", comm="gzip", pattern="replaced", fname="/usr/bin/gzip")
@@ -265,6 +279,25 @@ class ServiceTests(unittest.TestCase):
             user = service.AuthManager(users).authenticate(Path(token).read_text().strip())
             self.assertEqual(user["role"], "admin")
             self.assertFalse(service.ensure_admin(users, token))
+
+    def test_service_admin_sees_local_alerts_but_not_other_clients(self):
+        with tempfile.TemporaryDirectory() as d:
+            service.ensure_admin(f"{d}/users.yaml", f"{d}/token")
+            token = Path(d, "token").read_text().strip()
+            eng = GuardEngine(policy_path=f"{d}/p.yaml", db_path=":memory:", log_path="")
+            srv, _ = start_server_background(eng, host="127.0.0.1", port=0, auth=service.AuthManager(f"{d}/users.yaml"))
+            try:
+                for tenant, i in (("", 1), ("acme", 2)):
+                    eng.storage.insert_alert({"alert_id": f"a{i}", "ts": "2026-01-01T00:00:00", "rule": "ioc_match", "tenant": tenant})
+                req = urllib.request.Request(f"http://127.0.0.1:{srv.server_address[1]}/api/alert-groups",
+                                             headers={"Authorization": f"Bearer {token}"})
+                items = json.load(urllib.request.urlopen(req, timeout=5))["items"]
+                self.assertEqual([a["alert_id"] for a in items], ["a1"])
+                self.assertIn("what", items[0]["explain"])
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                eng.stop()
 
     def test_installed_copy_runs_from_its_own_folder(self):
         with tempfile.TemporaryDirectory() as d:

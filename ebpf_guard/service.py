@@ -40,6 +40,7 @@ ConfigurationDirectoryMode=0700
 StateDirectory=ebpf-guard
 StateDirectoryMode=0700
 UMask=0077
+Environment=PYTHONUNBUFFERED=1
 EnvironmentFile=-{ETC_DIR}/env
 ExecStartPre={BIN} ensure-admin --users {ETC_DIR}/users.yaml --token-file {TOKEN_FILE}
 ExecStart={BIN} ui --mode auto --host 127.0.0.1 --port {port} --policy {ETC_DIR}/policy.yaml --users {ETC_DIR}/users.yaml --db {STATE_DIR}/ebpf_guard.db --log {STATE_DIR}/alerts.jsonl
@@ -66,7 +67,7 @@ def ensure_admin(users_path: str, token_file: str) -> bool:
     path.unlink(missing_ok=True)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(auth.add_user(name, "admin") + "\n")
+        f.write(auth.add_user(name, "admin", local=True) + "\n")
     return True
 
 

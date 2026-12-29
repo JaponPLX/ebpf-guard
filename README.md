@@ -37,8 +37,10 @@ python3 -m ebpf_guard ui --host 0.0.0.0 --port 8765 --token mi_token_seguro
 # 5) App de Escritorio PySide6 con bandeja y notificaciones
 python3 -m ebpf_guard desktop
 
-# 6) Generar servicio systemd
-python3 -m ebpf_guard install-service --output ebpf-guard.service
+# 6) Arranque automatico: copia el programa a /usr/lib/ebpf-guard y lo activa como servicio
+sudo python3 -m ebpf_guard install-service --install
+sudo cat /etc/ebpf-guard/admin-token     # tu clave para entrar en la consola
+sudo ebpf-guard uninstall-service        # quitarlo (conserva configuracion e historial)
 
 # 7) Sensores eBPF reales en kernel (como root)
 sudo -E python3 -m ebpf_guard ui --mode ebpf --kernel-enforce
@@ -139,6 +141,42 @@ python3 -m ebpf_guard add-user sucursal-norte --role agent --tenant acme
 ```
 La central fija el nombre del agente y el cliente a partir del token (el agente no puede suplantar a otro). Las acciones (kill, pausar,
 forense) sobre alertas remotas se rechazan: hay que ejecutarlas en el servidor de origen. Usa HTTPS delante de la central.
+
+### Uso diario: avisos, excepciones y bloqueo
+
+- **Explicacion:** cada alerta dice que paso, por que importa y que hacer.
+- **Agrupadas:** las alertas iguales salen en una fila con su numero de veces. Todas se conservan en la base de datos.
+- **"Esto es normal":** ignora solo ese caso (24 h o siempre), ese programa en ese tipo de aviso, o ese programa en casi todos.
+  La ultima opcion no se permite con programas que tambien usan los atacantes (`bash`, `python`, `curl`...) y nunca apaga
+  la inteligencia de amenazas ni la deteccion de ransomware.
+- **Asistente de bloqueo** (pestana de resumen): tras unos dias de simulacro pregunta por cada programa que habria cerrado.
+  Solo deja activar el bloqueo cuando no queda ninguno por revisar.
+
+### Ransomware por comportamiento
+
+Con el sensor eBPF, `ransomware_behavior` salta cuando un proceso sustituye 20 archivos por copias con otra extension en 10
+segundos, y lo congela (tambien en el host). `mass_file_changes` avisa de 500 borrados o renombrados. Limites:
+
+- los primeros 20 archivos ya estan cifrados cuando actua: **no sustituye a las copias de seguridad**;
+- no ve el cifrado que conserva el nombre original, ni el que lanza un proceso nuevo por archivo (para eso estan los archivos trampa);
+- comprimir muchos archivos **dentro de un contenedor** puede activarlo; en el host, `lists.trusted_file_tools` lo evita;
+- no funciona en modo ProcMon.
+
+### Conexiones por nombre
+
+Como root, ebpf-guard lee las respuestas DNS del equipo y de los contenedores y muestra el dominio junto a la IP.
+`settings.threat_intel.bad_domains` avisa de dominios concretos y sus subdominios. No ve DNS cifrado (DoH/DoT), y el nombre es una
+pista, no una prueba: si varias webs comparten la IP, solo avisa. Los `allowed_hosts` por nombre de los agentes de IA usan este dato.
+
+### Instaladores y pruebas
+
+```bash
+packaging/build.sh deb     # dist/ebpf-guard_1.0.0_all.deb   (Debian y Ubuntu)
+packaging/build.sh arch    # dist/ebpf-guard-1.0.0-1-any.pkg.tar.zst
+sudo python3 scripts/stress.py --minutes 120   # resistencia: memoria, retraso y eventos perdidos
+```
+
+`.github/workflows/tests.yml` ejecuta las pruebas, carga el sensor en un kernel real e instala el `.deb` en cada cambio.
 
 ### Aislamiento entre clientes (multi-tenant)
 Cada usuario nominal solo ve alertas, eventos, incidentes, agentes, informes (HTML/MD/JSON/PDF), exportaciones, topologia, MITRE, dry-run y

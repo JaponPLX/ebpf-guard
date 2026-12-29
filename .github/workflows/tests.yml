@@ -1,0 +1,52 @@
+name: Pruebas
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.12", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: pip install -e ".[pdf]"
+      - run: python -m unittest discover -s tests
+
+  ebpf:
+    # Carga el sensor en un kernel real y mide que no pierda eventos.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-bpfcc python3-yaml python3-psutil python3-rich "linux-headers-$(uname -r)"
+      - run: sudo /usr/bin/python3 scripts/stress.py --minutes 1
+
+  paquete:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y python3-yaml
+      - run: packaging/build.sh deb
+      - run: |
+          sudo apt-get install -y ./dist/*.deb
+          sudo systemctl enable --now ebpf-guard
+          sleep 15
+          systemctl is-active ebpf-guard
+          token=$(sudo cat /etc/ebpf-guard/admin-token)
+          curl -fsS -H "Authorization: Bearer $token" http://127.0.0.1:8765/api/status
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8765/api/status)" = 401
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ebpf-guard-deb
+          path: dist/*.deb

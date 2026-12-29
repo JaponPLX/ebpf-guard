@@ -1,0 +1,20 @@
+# Construir con: packaging/build.sh arch
+pkgname=ebpf-guard
+pkgver=@VERSION@
+pkgrel=1
+pkgdesc='Vigilancia de seguridad en tiempo real para Linux con eBPF y consola web'
+arch=(any)
+license=(unknown)
+depends=(python python-yaml python-psutil python-rich)
+optdepends=('python-bcc: sensor eBPF (recomendado; sin el usa el modo basico)'
+            'linux-headers: necesario para el sensor eBPF')
+makedepends=(python-yaml)
+install=ebpf-guard.install
+source=(ebpf_guard.tar)
+sha256sums=(SKIP)
+
+package() {
+  cd "$srcdir"
+  PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -c \
+    'import sys; from ebpf_guard.service import install_files; install_files(sys.argv[1], unit_dir="/usr/lib/systemd/system")' "$pkgdir"
+}

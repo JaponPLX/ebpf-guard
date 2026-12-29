@@ -83,6 +83,7 @@ class GuardRequestHandler(BaseHTTPRequestHandler):
         - Sin autenticacion (solo loopback): None = sin filtro.
         - Token legacy --token (operador local): el tenant local de este
           servidor; ve sus alertas locales, no las de otros clientes.
+        - Usuario marcado `local` (el que crea el servicio): igual que el anterior.
         - Usuario nominal con tenant: solo ese tenant.
         - Usuario nominal sin tenant: NO_TENANT = no ve nada.
         El ambito nunca sale del parametro `?tenant=` de la URL: ese filtro
@@ -91,7 +92,7 @@ class GuardRequestHandler(BaseHTTPRequestHandler):
         if not self.server.auth.enabled:
             return None
         user = self._user or {}
-        if user.get("name") == "admin-token":
+        if user.get("local"):
             return self._local_tenant()
         tenant = user.get("tenant", "")
         return tenant if tenant else NO_TENANT
@@ -108,7 +109,7 @@ class GuardRequestHandler(BaseHTTPRequestHandler):
         if not self.server.auth.enabled:
             return True
         user = self._user or {}
-        return user.get("name") == "admin-token" or user.get("tenant", "") == self._local_tenant()
+        return bool(user.get("local")) or user.get("tenant", "") == self._local_tenant()
 
     def _check_browser_origin(self, method: str) -> bool:
         """Impide que una web ajena abierta en el navegador use la API (CSRF y DNS rebinding)."""

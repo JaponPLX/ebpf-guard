@@ -1,0 +1,7 @@
+post_install() {
+  echo "Para que arranque solo:   sudo systemctl enable --now ebpf-guard"
+  echo "Consola:                  http://127.0.0.1:8765"
+  echo "Tu clave de entrada:      sudo cat /etc/ebpf-guard/admin-token"
+}
+post_upgrade() { systemctl try-restart ebpf-guard || true; }
+pre_remove() { systemctl disable --now ebpf-guard 2>/dev/null || true; }

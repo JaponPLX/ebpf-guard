@@ -1,0 +1,7 @@
+#!/bin/sh
+set -e
+[ ! -d /run/systemd/system ] || systemctl daemon-reload
+# "apt purge" borra tambien la configuracion y el historial; "apt remove" los conserva.
+if [ "$1" = purge ]; then
+    rm -rf /etc/ebpf-guard /var/lib/ebpf-guard
+fi

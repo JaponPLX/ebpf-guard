@@ -423,3 +423,4 @@ tbody tr.selected { background: rgba(56, 189, 248, 0.12); }
 #readiness-box p { margin: 0; }
 .ready-item { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; width: 100%; }
 .ready-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.btn:disabled { opacity: 0.45; cursor: not-allowed; }

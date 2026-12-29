@@ -390,16 +390,16 @@ class GuardEngine:
         if not alert:
             return None
         if scope not in ("exact", "program", "always"):
-            raise ValueError("Alcance invalido: usa exact, program o always.")
+            raise ValueError("Alcance inválido: usa exact, program o always.")
         program = event_program({**alert, "fname": alert.get("exec", "")})
         if scope != "exact":
             if not program:
-                raise ValueError("No se sabe que programa fue: usa solo este caso.")
+                raise ValueError("No se sabe qué programa fue: usa solo este caso.")
             if scope == "always" and not program.startswith("/"):
                 raise ValueError("No se conoce la ruta de ese programa y el nombre se puede falsificar: usa solo este caso.")
             if scope == "always" and canonical_name(os.path.basename(program)) in GENERIC_PROGRAMS:
                 raise ValueError(
-                    f"'{os.path.basename(program)}' lo usan tambien los atacantes: ignorarlo siempre te dejaria sin proteccion. "
+                    f"'{os.path.basename(program)}' lo usan también los atacantes: ignorarlo siempre te dejaría sin protección. "
                     "Elige solo este caso.")
         entry = self.policy.add_allowlist({
             "rule": "*" if scope == "always" else alert.get("rule", "*"),
@@ -455,11 +455,11 @@ class GuardEngine:
     def activate_enforce(self, actor: str = "operator", tenant: str | None = None, accept_short: bool = False) -> dict:
         state = self.readiness(tenant=tenant)
         if state["mode"] != "dryrun":
-            raise ValueError("Primero usa el modo simulacro unos dias.")
+            raise ValueError("Primero usa el modo simulacro unos días.")
         if state["pending"]:
             raise ValueError(f"Quedan {len(state['pending'])} programa(s) por revisar.")
         if state["days"] < state["min_days"] and not accept_short:
-            raise ValueError(f"Solo llevas {state['days']} dias de simulacro; se recomiendan {state['min_days']}.")
+            raise ValueError(f"Solo llevas {state['days']} días de simulacro; se recomiendan {state['min_days']}.")
         self.policy.update_settings({"mode": "enforce"})
         self.storage.add_audit(actor, "enforce_activated", "settings", f"dias de simulacro={state['days']}")
         self._publish("status", self.get_status())

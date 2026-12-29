@@ -1,0 +1,7 @@
+#!/bin/sh
+set -e
+if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
+    systemctl disable --now ebpf-guard || true
+fi
+# Python deja aqui archivos compilados que el paquete no conoce.
+find /usr/lib/ebpf-guard -type d -name __pycache__ -prune -exec rm -rf {} + 2>/dev/null || true
