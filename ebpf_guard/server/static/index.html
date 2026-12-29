@@ -1,0 +1,588 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ebpf-guard — Plataforma SOC Runtime</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Sidebar -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-logo">eBPF</div>
+        <div>
+          <div class="brand-name">ebpf-guard</div>
+          <div class="brand-sub">Runtime SOC &amp; SOAR v1.0</div>
+        </div>
+      </div>
+
+      <nav class="nav">
+        <button class="nav-item active" data-tab="overview">
+          <span class="nav-dot"></span> Resumen
+        </button>
+        <button class="nav-item" data-tab="topology">
+          <span class="nav-dot"></span> Topología e Incidentes
+          <span class="badge-count" id="nav-open-incidents">0</span>
+        </button>
+        <button class="nav-item" data-tab="alerts">
+          <span class="nav-dot"></span> Alertas y Forense
+          <span class="badge-count" id="nav-open-alerts">0</span>
+        </button>
+        <button class="nav-item" data-tab="telemetry">
+          <span class="nav-dot"></span> Telemetría en Vivo
+        </button>
+        <button class="nav-item" data-tab="rules">
+          <span class="nav-dot"></span> Reglas, Builder y Baseline
+        </button>
+        <button class="nav-item" data-tab="intel">
+          <span class="nav-dot"></span> MITRE, FIM e IOCs
+        </button>
+        <button class="nav-item" data-tab="lab">
+          <span class="nav-dot"></span> Laboratorio de Ataques
+        </button>
+        <button class="nav-item" data-tab="system">
+          <span class="nav-dot"></span> Doctor e Integraciones
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="sse-status" id="sse-indicator">
+          <span class="pulse-dot"></span>
+          <span id="sse-label">Conectando stream...</span>
+        </div>
+        <div class="kernel-mini" id="sidebar-backend-info">Sensor: cargando...</div>
+      </div>
+    </aside>
+
+    <!-- Main area -->
+    <div class="main-area">
+      <header class="topbar">
+        <div class="topbar-controls">
+          <label class="ctrl-group">
+            <span>Sensor</span>
+            <select id="ctrl-backend">
+              <option value="auto">Auto</option>
+              <option value="ebpf">eBPF Kernel</option>
+              <option value="procmon">ProcMon Real</option>
+              <option value="simulator">Simulador Auto</option>
+            </select>
+          </label>
+
+          <label class="ctrl-group">
+            <span>Modo</span>
+            <select id="ctrl-mode">
+              <option value="observe">Observar</option>
+              <option value="learning">Aprendizaje (Baseline)</option>
+              <option value="dryrun">Simulacro (anota qué bloquearía)</option>
+              <option value="enforce">Enforce (Bloqueo)</option>
+            </select>
+          </label>
+
+          <label class="toggle-pill">
+            <input type="checkbox" id="ctrl-include-host" />
+            <span>Incluir Host</span>
+          </label>
+
+          <label class="toggle-pill">
+            <input type="checkbox" id="ctrl-any-shell" />
+            <span>Cualquier Shell</span>
+          </label>
+
+          <label class="toggle-pill" title="Playbook SOAR: pausar procesos en contenedores ante alertas criticas">
+            <input type="checkbox" id="ctrl-autocontain" />
+            <span>SOAR Auto-Contener</span>
+          </label>
+        </div>
+
+        <div class="topbar-actions">
+          <span class="user-chip hidden" id="user-chip"></span>
+          <button class="btn btn-sm hidden" id="btn-logout">Salir</button>
+          <button class="btn btn-accent" id="btn-quick-demo">Lanzar Demo Ataque</button>
+        </div>
+      </header>
+
+      <div class="banner-warn hidden" id="backend-warning"></div>
+
+      <main class="content">
+        <!-- 1. OVERVIEW -->
+        <section class="tab-panel active" id="tab-overview">
+          <div class="kpi-grid">
+            <div class="kpi-card">
+              <div class="kpi-label">Eventos Analizados</div>
+              <div class="kpi-value" id="kpi-events">0</div>
+              <div class="kpi-sub" id="kpi-sensors-sub">execve / connect / openat</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">Alertas Totales</div>
+              <div class="kpi-value" id="kpi-alerts">0</div>
+              <div class="kpi-sub">Detecciones acumuladas</div>
+            </div>
+            <div class="kpi-card kpi-danger">
+              <div class="kpi-label">Alertas Abiertas</div>
+              <div class="kpi-value" id="kpi-open">0</div>
+              <div class="kpi-sub">Requieren triaje o cierre</div>
+            </div>
+            <div class="kpi-card kpi-warn">
+              <div class="kpi-label">Incidentes Correlacionados</div>
+              <div class="kpi-value" id="kpi-incidents">0</div>
+              <div class="kpi-sub">Cadenas multi-etapa</div>
+            </div>
+            <div class="kpi-card kpi-ok">
+              <div class="kpi-label">Contenciones / Bloqueos</div>
+              <div class="kpi-value" id="kpi-contained">0</div>
+              <div class="kpi-sub" id="kpi-baselines-sub">0 perfiles baseline</div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3>Agentes IA — Guardrails y botón de pánico</h3>
+              <span class="muted">Pausar / aislar / reanudar un agente completo</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Agente</th>
+                    <th>Confianza</th>
+                    <th>Modo</th>
+                    <th>Muestras aprendidas</th>
+                    <th>Acciones</th>
+                  </tr>
+                </thead>
+                <tbody id="ai-agents-body"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-header">
+                <h3>Actividad de Alertas (Timeline)</h3>
+                <span class="muted">Últimos intervalos</span>
+              </div>
+              <div class="timeline-chart" id="chart-timeline"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h3>Distribución por Severidad y Reglas</h3>
+                <span class="muted">SQLite en vivo</span>
+              </div>
+              <div class="sev-bars" id="chart-severity"></div>
+              <div class="rule-bars" id="chart-rules"></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3>Últimas Alertas Críticas y Altas</h3>
+              <button class="btn btn-sm" data-goto="alerts">Ver todas</button>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Hora</th>
+                    <th>Severidad</th>
+                    <th>Regla</th>
+                    <th>Proceso Padre -> Hijo</th>
+                    <th>Ámbito</th>
+                    <th>Acción</th>
+                    <th></th>
+                  </tr>
+                </thead>
+                <tbody id="overview-recent-body"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- 2. TOPOLOGY & CORRELATED INCIDENTS -->
+        <section class="tab-panel" id="tab-topology">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3>Mapa Vivo de Topología (Ámbito -> Procesos -> Red / Archivos)</h3>
+                <span class="muted" id="topology-summary">Cargando grafo...</span>
+              </div>
+              <button class="btn btn-sm" id="btn-refresh-topology">Actualizar Grafo</button>
+            </div>
+            <div class="topology-wrap">
+              <svg id="topology-svg" viewBox="0 0 1120 420" preserveAspectRatio="xMidYMid meet"></svg>
+            </div>
+            <div class="topology-selected hidden" id="topology-selected-bar"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3>Incidentes Correlacionados (Kill-Chain Multi-Etapa)</h3>
+              <span class="muted">Agrupación automática en ventana de 180s</span>
+            </div>
+            <div id="incidents-list" class="incidents-list"></div>
+          </div>
+        </section>
+
+        <!-- 3. ALERTS & FORENSICS -->
+        <section class="tab-panel" id="tab-alerts">
+          <div class="toolbar">
+            <input type="search" id="flt-alert-search" placeholder="Buscar regla, proceso, ruta, contenedor..." />
+            <select id="flt-alert-severity">
+              <option value="">Todas las severidades</option>
+              <option value="critical">Crítica</option>
+              <option value="high">Alta</option>
+              <option value="medium">Media</option>
+              <option value="low">Baja</option>
+            </select>
+            <select id="flt-alert-status">
+              <option value="">Todos los estados</option>
+              <option value="open">Abierta</option>
+              <option value="contained">Contenida</option>
+              <option value="acknowledged">Revisada</option>
+              <option value="resolved">Resuelta</option>
+              <option value="false_positive">Falso Positivo</option>
+            </select>
+            <button class="btn btn-sm" data-export="jsonl">Exportar JSONL</button>
+            <button class="btn btn-sm" data-export="csv">Exportar CSV</button>
+            <button class="btn btn-sm" data-download="/api/report?format=html&days=7" data-filename="ebpf-guard-informe-semanal.html">Informe semanal</button>
+            <button class="btn btn-sm" data-download="/api/report?format=pdf&days=7" data-filename="ebpf-guard-informe-semanal.pdf">Informe semanal (PDF)</button>
+            <button class="btn btn-sm" data-download="/api/compliance?format=html&days=30" data-filename="ebpf-guard-cumplimiento.html">Cumplimiento</button>
+          </div>
+
+          <div class="split-alerts">
+            <div class="card table-card">
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Hora</th>
+                      <th>Sev</th>
+                      <th>Regla</th>
+                      <th>Proceso / Objetivo</th>
+                      <th>Ámbito</th>
+                      <th>Acción</th>
+                      <th>Estado</th>
+                    </tr>
+                  </thead>
+                  <tbody id="alerts-table-body"></tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="card inspector-card" id="alert-inspector">
+              <div class="empty-state">
+                Selecciona una alerta para inspeccionar su linaje de procesos, evidencia forense, análisis IA y respuesta activa.
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 4. TELEMETRY -->
+        <section class="tab-panel" id="tab-telemetry">
+          <div class="toolbar">
+            <input type="search" id="flt-ev-search" placeholder="Filtrar binario, IP, archivo, comm..." />
+            <select id="flt-ev-sensor">
+              <option value="">Todos los sensores</option>
+              <option value="execve">execve (Procesos)</option>
+              <option value="connect">connect (Red TCP)</option>
+              <option value="openat">openat (Archivos)</option>
+              <option value="priv_esc">priv_esc (Credenciales)</option>
+              <option value="ptrace">ptrace (Inyección)</option>
+              <option value="memfd">memfd (Fileless RAM)</option>
+              <option value="fim">fim (Integridad SHA-256)</option>
+            </select>
+            <label class="toggle-pill">
+              <input type="checkbox" id="flt-ev-container" />
+              <span>Solo Contenedores</span>
+            </label>
+            <button class="btn btn-sm" id="btn-pause-stream">Pausar Stream</button>
+          </div>
+          <div class="card">
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Hora</th>
+                    <th>Fuente</th>
+                    <th>Sensor</th>
+                    <th>PID / PPID</th>
+                    <th>Padre -> Proceso</th>
+                    <th>Objetivo / Ruta / Destino</th>
+                    <th>Ámbito</th>
+                  </tr>
+                </thead>
+                <tbody id="events-table-body"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- 5. RULES, BUILDER & BASELINE -->
+        <section class="tab-panel" id="tab-rules">
+          <div class="card">
+            <div class="card-header">
+              <h3>Constructor de Reglas Declarativas</h3>
+              <span class="muted">Crea reglas personalizadas activas en tiempo real</span>
+            </div>
+            <form id="custom-rule-form" class="builder-grid">
+              <input type="text" id="rb-id" placeholder="id_regla (ej: block_nc_tmp)" required />
+              <input type="text" id="rb-title" placeholder="Título descriptivo" required />
+              <select id="rb-sensor">
+                <option value="execve">Sensor: execve</option>
+                <option value="connect">Sensor: connect</option>
+                <option value="openat">Sensor: openat</option>
+                <option value="ptrace">Sensor: ptrace</option>
+                <option value="memfd">Sensor: memfd</option>
+                <option value="any">Sensor: any</option>
+              </select>
+              <select id="rb-severity">
+                <option value="high">Severidad: High</option>
+                <option value="critical">Severidad: Critical</option>
+                <option value="medium">Severidad: Medium</option>
+                <option value="low">Severidad: Low</option>
+              </select>
+              <select id="rb-action">
+                <option value="observe">Acción: observe</option>
+                <option value="pause">Acción: pause</option>
+                <option value="kill">Acción: kill</option>
+              </select>
+              <input type="text" id="rb-parent" placeholder="Padre exacto (ej: nginx, node)" />
+              <input type="text" id="rb-exec-regex" placeholder="Regex ejecutable/ruta (ej: /tmp/|nc$)" />
+              <input type="text" id="rb-args-regex" placeholder="Regex args (ej: -e /bin/sh)" />
+              <input type="text" id="rb-ports" placeholder="Puertos TCP (ej: 4444,9001)" />
+              <input type="text" id="rb-mitre" placeholder="MITRE IDs (ej: T1059,T1105)" />
+              <label class="toggle-pill">
+                <input type="checkbox" id="rb-container-only" />
+                <span>Solo Contenedores</span>
+              </label>
+              <button type="submit" class="btn btn-accent">Crear Regla</button>
+            </form>
+          </div>
+
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-header">
+                <h3>Reglas Activas</h3>
+                <span class="muted">Configuración en caliente</span>
+              </div>
+              <div id="rules-list" class="rules-list"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h3>Editor de Política YAML</h3>
+                <button class="btn btn-accent btn-sm" id="btn-save-yaml">Guardar y Aplicar YAML</button>
+              </div>
+              <textarea id="policy-yaml-editor" spellcheck="false"></textarea>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-header">
+                <h3>Perfiles Conductuales (Baseline)</h3>
+                <button class="btn btn-danger btn-sm" id="btn-reset-baselines">Reiniciar Perfiles</button>
+              </div>
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Ámbito / Servicio</th>
+                      <th>Muestras</th>
+                      <th>Binarios</th>
+                      <th>Red</th>
+                      <th>Rutas</th>
+                    </tr>
+                  </thead>
+                  <tbody id="baselines-table-body"></tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h3>Allowlist (Excepciones)</h3>
+                <span class="muted">Supresión de falsos positivos</span>
+              </div>
+              <div id="allowlist-box"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 6. MITRE, FIM & THREAT INTEL -->
+        <section class="tab-panel" id="tab-intel">
+          <div class="card">
+            <div class="card-header">
+              <h3>Matriz de Cobertura e Impactos MITRE ATT&amp;CK</h3>
+              <button class="btn btn-sm" id="btn-refresh-mitre">Actualizar Matriz</button>
+            </div>
+            <div class="mitre-grid" id="mitre-matrix"></div>
+          </div>
+
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-header">
+                <h3>Integridad de Archivos (FIM SHA-256)</h3>
+                <div style="display:flex;gap:8px;flex-wrap:wrap">
+                  <button class="btn btn-sm" id="btn-fim-toggle">Activar FIM</button>
+                  <button class="btn btn-sm" id="btn-fim-scan">Escanear Ahora</button>
+                  <button class="btn btn-accent btn-sm" id="btn-fim-demo">Probar Tampering (Lab)</button>
+                </div>
+              </div>
+              <div class="muted" id="fim-status-line">FIM detenido</div>
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Archivo Monitoreado</th>
+                      <th>SHA-256 (prefix)</th>
+                      <th>Permisos</th>
+                      <th>Tamaño</th>
+                    </tr>
+                  </thead>
+                  <tbody id="fim-table-body"></tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h3>Threat Intelligence (IOCs Locales)</h3>
+              </div>
+              <form id="intel-ip-form" class="toolbar">
+                <input type="text" id="intel-ip-input" placeholder="Agregar IP maliciosa (ej: 203.0.113.50)" required />
+                <input type="text" id="intel-ip-note" placeholder="Motivo / Etiqueta" />
+                <button type="submit" class="btn btn-accent btn-sm">Agregar IOC</button>
+              </form>
+              <div id="intel-patterns-box" class="rules-list"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 7. ATTACK LAB -->
+        <section class="tab-panel" id="tab-lab">
+          <div class="card lab-hero">
+            <div>
+              <h3>Laboratorio Interactivo de Amenazas</h3>
+              <p class="muted">
+                Ejecuta ataques simulados, cadenas APT multi-etapa, desvío de baseline y pruebas de integridad FIM
+                de forma segura sin necesitar root ni Docker.
+              </p>
+            </div>
+            <div class="lab-hero-actions">
+              <button class="btn btn-accent" id="btn-guided-baseline">Demo Baseline + Drift</button>
+              <button class="btn" id="btn-lab-fim-demo">Demo Tampering FIM</button>
+              <button class="btn" id="btn-toggle-autosim">Activar Simulador Continuo</button>
+            </div>
+          </div>
+          <div class="scenarios-grid" id="scenarios-grid"></div>
+        </section>
+
+        <!-- 8. SYSTEM & INTEGRATIONS -->
+        <section class="tab-panel" id="tab-system">
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-header">
+                <h3>Diagnóstico del Sistema (Doctor)</h3>
+                <button class="btn btn-sm" id="btn-refresh-doctor">Re-verificar</button>
+              </div>
+              <div id="doctor-grid" class="doctor-grid"></div>
+              <div id="doctor-tips" class="doctor-tips"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h3>IA y Webhooks (Slack / Discord / SIEM)</h3>
+                <button class="btn btn-sm" id="btn-test-webhook">Probar Webhook</button>
+              </div>
+              <form id="integrations-form" class="form-grid">
+                <label>
+                  <span>Proveedor de Triaje IA</span>
+                  <select id="cfg-ai-provider">
+                    <option value="auto">Automático (API env u Offline)</option>
+                    <option value="anthropic">Anthropic Claude</option>
+                    <option value="openai">OpenAI / Ollama compatible</option>
+                    <option value="offline">Heurístico Offline</option>
+                  </select>
+                </label>
+                <label>
+                  <span>Modelo IA</span>
+                  <input type="text" id="cfg-ai-model" placeholder="claude-sonnet-4-20250514" />
+                </label>
+                <label>
+                  <span>Endpoint OpenAI/Ollama (opcional)</span>
+                  <input type="text" id="cfg-ai-endpoint" placeholder="http://127.0.0.1:11434/v1" />
+                </label>
+                <label class="toggle-pill">
+                  <input type="checkbox" id="cfg-wh-enabled" />
+                  <span>Activar Webhooks en Alertas</span>
+                </label>
+                <label>
+                  <span>Severidad mínima Webhook</span>
+                  <select id="cfg-wh-minsev">
+                    <option value="low">Low</option>
+                    <option value="medium">Medium</option>
+                    <option value="high">High</option>
+                    <option value="critical">Critical</option>
+                  </select>
+                </label>
+                <label>
+                  <span>Slack Webhook URL</span>
+                  <input type="url" id="cfg-wh-slack" placeholder="https://hooks.slack.com/services/..." />
+                </label>
+                <label>
+                  <span>Discord Webhook URL</span>
+                  <input type="url" id="cfg-wh-discord" placeholder="https://discord.com/api/webhooks/..." />
+                </label>
+                <label>
+                  <span>SIEM HTTP JSON URL</span>
+                  <input type="url" id="cfg-wh-siem" placeholder="https://siem.local/ingest" />
+                </label>
+                <div class="form-actions">
+                  <button type="submit" class="btn btn-accent">Guardar Integraciones</button>
+                </div>
+              </form>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3>Bitácora de Auditoría</h3>
+              <button class="btn btn-sm" id="btn-refresh-audit">Actualizar</button>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Hora</th>
+                    <th>Actor</th>
+                    <th>Acción</th>
+                    <th>Objetivo</th>
+                    <th>Detalle</th>
+                  </tr>
+                </thead>
+                <tbody id="audit-table-body"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <div class="login-overlay hidden" id="login-overlay">
+    <form class="login-card" id="login-form" autocomplete="off">
+      <h2>ebpf-guard</h2>
+      <p>Inicia sesion con tu token de acceso.</p>
+      <input type="password" id="login-token" placeholder="Token" required autofocus />
+      <div class="login-error hidden" id="login-error"></div>
+      <button class="btn btn-accent" type="submit">Entrar</button>
+    </form>
+  </div>
+
+  <div class="toast-container" id="toast-container"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

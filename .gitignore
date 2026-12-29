@@ -1,0 +1,19 @@
+.env
+alerts.jsonl
+*.db
+*.db-wal
+*.db-shm
+policy.yaml
+__pycache__/
+*.pyc
+*.egg-info/
+dist/
+build/
+users.yaml
+
+.venv/
+
+# Informes y registros generados
+informe-semanal.pdf
+alerts.jsonl.*
+blocked_ips.txt

@@ -1,0 +1,60 @@
+# ebpf-guard como DaemonSet: un agente por nodo, con consola SOC por Service interno.
+#
+# ANTES DE APLICAR:
+#   1) Crea los usuarios y sube el archivo como Secret (los tokens quedan solo como hash):
+#        python3 -m ebpf_guard add-user ana --role analyst --users users.yaml
+#        kubectl -n ebpf-guard create secret generic ebpf-guard-users --from-file=users.yaml
+#   2) Sin usuarios el servidor se niega a escuchar en la red (por diseno).
+#   3) El modo 'ebpf' real necesita privilegios y headers del kernel del nodo; el modo
+#      'procmon' (por defecto aqui) solo necesita hostPID. Empieza con procmon y modo observe.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ebpf-guard
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: ebpf-guard
+  namespace: ebpf-guard
+spec:
+  selector:
+    matchLabels: {app: ebpf-guard}
+  template:
+    metadata:
+      labels: {app: ebpf-guard}
+    spec:
+      hostPID: true            # ver procesos de otros contenedores del nodo
+      containers:
+        - name: agent
+          image: ebpf-guard:1.0.0   # reemplaza por tu registro
+          args: ["ui", "--host", "0.0.0.0", "--port", "8765", "--mode", "procmon",
+                 "--db", "/data/ebpf_guard.db", "--log", "/data/alerts.jsonl",
+                 "--policy", "/data/policy.yaml", "--users", "/etc/ebpf-guard/users.yaml"]
+          ports:
+            - {containerPort: 8765, name: console}
+          securityContext:
+            privileged: true   # imprescindible para eBPF real; con procmon prueba a quitarlo
+          readinessProbe:
+            httpGet: {path: /, port: console}
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {cpu: 500m, memory: 512Mi}
+          volumeMounts:
+            - {name: users, mountPath: /etc/ebpf-guard, readOnly: true}
+            - {name: data, mountPath: /data}
+      volumes:
+        - name: users
+          secret: {secretName: ebpf-guard-users}
+        - name: data
+          emptyDir: {}         # usa un PVC si quieres conservar alertas entre reinicios
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ebpf-guard-console
+  namespace: ebpf-guard
+spec:
+  selector: {app: ebpf-guard}
+  ports:
+    - {port: 8765, targetPort: console}

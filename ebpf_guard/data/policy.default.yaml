@@ -1,0 +1,466 @@
+version: 1
+settings:
+  mode: observe          # observe | dryrun (simulacro: registra que habria hecho) | learning | enforce
+  include_host: false
+  any_shell: false
+  kernel_enforce: false
+  cooldown_seconds: 5
+  playbooks:
+    enabled: true
+    auto_contain_critical: false
+  threat_intel:
+    enabled: true
+    bad_ips: []
+    bad_sha256: []
+  fim:
+    enabled: true
+    paths:
+      - /etc/passwd
+      - /etc/sudoers
+      - /etc/ssh/sshd_config
+      - /etc/ld.so.preload
+      # Persistencia: lo que un atacante modifica para sobrevivir a un reinicio
+      - /etc/cron.d
+      - /etc/cron.daily
+      - /var/spool/cron
+      - /var/spool/cron/crontabs
+      - /etc/systemd/system
+      - /etc/rc.local
+      - /etc/profile.d
+      - /root/.ssh/authorized_keys
+  agent_name: ""          # etiqueta de este agente en consolas centrales (por defecto, el hostname)
+  tenant: ""              # etiqueta de cliente/organizacion
+  canary:
+    paths: []             # archivos senuelo anti-ransomware, ej: /srv/datos/.respaldo_no_tocar.docx
+  auth_watch:
+    enabled: false        # fuerza bruta SSH leyendo auth.log / secure / journalctl
+    threshold: 8
+    window_seconds: 60
+    path: ""
+    block_enabled: true   # bloquear la IP con iptables al superar el umbral de bloqueo
+    block_threshold: 5    # fallos para bloquear (por defecto, 5)
+    block_window_seconds: 600  # ventana del umbral de bloqueo en segundos (por defecto, 10 minutos)
+    block_cooldown_seconds: 3600  # no re-bloquear la misma IP durante este tiempo
+  agent_guard:
+    learning_mode: false  # si es true, TODOS los agentes solo se observan (no se bloquea nada)
+    learning_days: 7      # periodo recomendado de aprendizaje antes de aplicar limites
+    enforce_unknown: false  # los agentes no declarados en `agents:` no reciben guardrails
+  central:
+    enabled: false        # enviar alertas a una consola central
+    url: ""               # ej: https://guard.miempresa.com:8765
+    api_key: ""           # mejor via variable de entorno EBPF_GUARD_CENTRAL_KEY
+  threat_feeds:
+    enabled: false        # descarga periodica de IPs maliciosas (requiere salida a Internet)
+    interval_hours: 12
+    feeds:
+      - name: feodo-tracker
+        url: https://feodotracker.abuse.ch/downloads/ipblocklist.txt
+      - name: emerging-threats-compromised
+        url: https://rules.emergingthreats.net/blockrules/compromised-ips.txt
+  ai:
+    enabled: true
+    provider: auto       # auto | anthropic | openai | offline
+    model: claude-sonnet-4-20250514
+    endpoint: ""
+  webhooks:
+    enabled: false
+    min_severity: high
+    slack_url: ""
+    discord_url: ""
+    siem_url: ""
+    syslog_host: ""      # SIEM por syslog (formato CEF): Splunk, Sentinel, QRadar, Elastic...
+    syslog_port: 514
+    syslog_proto: udp    # udp | tcp
+    throttle_seconds: 60 # no repetir el mismo aviso (mismo canal+regla+proceso) dentro de este tiempo
+    # Los secretos van en variables de entorno: TELEGRAM_BOT_TOKEN, SMTP_PASSWORD, TWILIO_AUTH_TOKEN
+    telegram_chat_id: ""
+    email_to: ""         # uno o varios, separados por coma
+    email_from: ""
+    smtp_host: ""
+    smtp_port: 587
+    smtp_user: ""
+    smtp_starttls: true
+    whatsapp_to: ""      # +573001234567 (via Twilio)
+    whatsapp_from: ""    # +14155238886 (numero de Twilio)
+    twilio_account_sid: ""
+
+# Agentes de IA conocidos: identidad, confianza y limites (guardrails).
+# Un agente solo recibe guardrails si esta declarado aqui. Empieza SIEMPRE con
+# learning_mode: true una semana: el agente solo se observa y al final se
+# genera una politica sugerida con lo que hizo de verdad. Al aplicar la
+# politica sugerida, learning_mode pasa a false y los limites empiezan a
+# bloquear (o pausar, segun `action`). `action`: observe | pause | kill | isolate.
+agents:
+  - id: claude-code
+    trust_level: medium
+    learning_mode: true
+    learning_days: 7
+    action: pause
+    process_markers: ["claude"]
+    allowed_paths: ["/home", "/srv/app", "/tmp"]
+    denied_paths: ["/etc/shadow", "/etc/gshadow", "/etc/sudoers", "/root/.ssh", "/home/*/.ssh", "/etc/ld.so.preload"]
+    denied_commands: ['rm\s+-rf\s+/', '(^|/)shutdown\b', '(^|/)reboot\b', 'chmod\s+777', '(^|/)mkfs', 'dd\s+.*of=/dev/']
+    allowed_hosts: []
+  - id: codex
+    trust_level: medium
+    learning_mode: true
+    learning_days: 7
+    action: pause
+    process_markers: ["codex"]
+    allowed_paths: ["/home", "/srv/app", "/tmp"]
+    denied_paths: ["/etc/shadow", "/etc/gshadow", "/etc/sudoers", "/root/.ssh", "/home/*/.ssh", "/etc/ld.so.preload"]
+    denied_commands: ['rm\s+-rf\s+/', '(^|/)shutdown\b', '(^|/)reboot\b', 'chmod\s+777', '(^|/)mkfs', 'dd\s+.*of=/dev/']
+    allowed_hosts: []
+  - id: agente-propio
+    trust_level: low
+    learning_mode: true
+    learning_days: 7
+    action: pause
+    process_markers: ["agente-propio", "ai-agent"]
+    allowed_paths: ["/home", "/srv/app", "/tmp"]
+    denied_paths: ["/etc/shadow", "/etc/gshadow", "/etc/sudoers", "/root/.ssh", "/home/*/.ssh", "/etc/ld.so.preload"]
+    denied_commands: ['rm\s+-rf\s+/', '(^|/)shutdown\b', '(^|/)reboot\b', 'chmod\s+777', '(^|/)mkfs', 'dd\s+.*of=/dev/']
+    allowed_hosts: []
+
+lists:
+  shells:
+    - sh
+    - bash
+    - dash
+    - ash
+    - zsh
+    - ksh
+    - csh
+    - tcsh
+    - fish
+    - busybox
+  service_parents:
+    - nginx
+    - apache2
+    - httpd
+    - php-fpm
+    - php-fpm8
+    - php
+    - php-cgi
+    - node
+    - nodejs
+    - java
+    - python
+    - python3
+    - gunicorn
+    - uwsgi
+    - ruby
+    - puma
+    - tomcat
+    - catalina
+    - dotnet
+    - mysqld
+    - postgres
+    - caddy
+    - envoy
+    - redis-server
+  downloaders:
+    - curl
+    - wget
+    - nc
+    - ncat
+    - netcat
+    - socat
+    - ftp
+    - tftp
+    - scp
+  sensitive_paths:
+    - /etc/shadow
+    - /etc/gshadow
+    - /etc/sudoers
+    - /etc/sudoers.d
+    - /etc/ld.so.preload
+    - /root/.ssh
+    - /.ssh/id_rsa
+    - /.ssh/id_ed25519
+    - /var/run/docker.sock
+    - /run/containerd/containerd.sock
+    - /var/run/secrets/kubernetes.io
+    - /proc/kcore
+  temp_exec_prefixes:
+    - /tmp/
+    - /var/tmp/
+    - /dev/shm/
+    - "memfd:"
+  suspicious_ports:
+    - 4444
+    - 4445
+    - 5555
+    - 6666
+    - 7777
+    - 8888
+    - 9001
+    - 1337
+    - 31337
+  private_cidrs:
+    - "127."
+    - "10."
+    - "192.168."
+    - "172.16."
+    - "172.17."
+    - "172.18."
+    - "172.19."
+    - "172.20."
+    - "172.21."
+    - "172.22."
+    - "172.23."
+    - "172.24."
+    - "172.25."
+    - "172.26."
+    - "172.27."
+    - "172.28."
+    - "172.29."
+    - "172.30."
+    - "172.31."
+
+rules:
+  - id: service_spawned_shell
+    title: Servicio ejecuto una shell
+    description: Un proceso de servicio web o base de datos lanzo una shell interactiva (patron tipico RCE).
+    sensor: execve
+    enabled: true
+    severity: critical
+    score: 92
+    action: kill
+    mitre: ["T1059.004", "T1190"]
+
+  - id: container_any_shell
+    title: Shell ejecutada en contenedor
+    description: Cualquier proceso dentro de un contenedor ejecuto una shell (activo cuando any_shell esta habilitado).
+    sensor: execve
+    enabled: true
+    severity: medium
+    score: 58
+    action: observe
+    mitre: ["T1059.004"]
+
+  - id: service_downloader_exec
+    title: Servicio ejecuto herramienta de descarga o tunel
+    description: Un proceso de servicio ejecuto curl, wget, netcat o socat.
+    sensor: execve
+    enabled: true
+    severity: high
+    score: 78
+    action: kill
+    mitre: ["T1105"]
+
+  - id: temp_or_memfd_exec
+    title: Ejecucion desde ruta temporal o memoria
+    description: Se ejecuto un binario desde /tmp, /dev/shm o memfd, tecnica comun de payloads en memoria.
+    sensor: execve
+    enabled: true
+    severity: high
+    score: 84
+    action: kill
+    mitre: ["T1059", "T1620"]
+
+  - id: service_outbound_reverse_shell
+    title: Conexion TCP saliente sospechosa
+    description: Una shell o servicio en contenedor inicio una conexion saliente a puerto C2 o IP externa inusual.
+    sensor: connect
+    enabled: true
+    severity: high
+    score: 86
+    action: pause
+    mitre: ["T1071.001", "T1059"]
+
+  - id: sensitive_file_access
+    title: Acceso a archivo o socket critico
+    description: Un proceso accedio a credenciales (/etc/shadow, llaves SSH), docker.sock o secretos Kubernetes.
+    sensor: openat
+    enabled: true
+    severity: high
+    score: 82
+    action: pause
+    mitre: ["T1003", "T1552"]
+
+  - id: privilege_escalation
+    title: Escalacion de privilegios a root
+    description: Un proceso hijo no privilegiado o servicio cambio credenciales efectivas hacia uid=0 de forma anomala.
+    sensor: priv_esc
+    enabled: true
+    severity: critical
+    score: 95
+    action: kill
+    mitre: ["T1548", "T1068"]
+
+  - id: ptrace_injection
+    title: Inyeccion o depuracion ptrace sobre proceso
+    description: Llamada ptrace (PTRACE_ATTACH / POKETEXT) tipica de inyeccion de codigo o volcado de credenciales.
+    sensor: ptrace
+    enabled: true
+    severity: critical
+    score: 94
+    action: kill
+    mitre: ["T1055"]
+
+  - id: memfd_fileless_exec
+    title: Creacion de ejecutable fileless (memfd_create)
+    description: Se creo o ejecuto un descriptor anonimo en memoria RAM para evadir inspeccion en disco.
+    sensor: memfd
+    enabled: true
+    severity: critical
+    score: 93
+    action: kill
+    mitre: ["T1620", "T1059"]
+
+  - id: ioc_match
+    title: Coincidencia de Threat Intelligence (IOC)
+    description: Comando ofuscado, IP maliciosa o hash SHA-256 presente en la lista local de indicadores de compromiso.
+    sensor: any
+    enabled: true
+    severity: critical
+    score: 92
+    action: kill
+    mitre: ["T1027", "T1071.001"]
+
+  - id: fim_tampering
+    title: Alteracion de Integridad de Archivos (FIM)
+    description: Archivo critico monitoreado fue modificado, eliminado o recibio bit SUID.
+    sensor: fim
+    enabled: true
+    severity: high
+    score: 88
+    action: observe
+    mitre: ["T1565.001", "T1548.001"]
+
+  - id: baseline_drift
+    title: Desviacion del perfil conductual (Baseline)
+    description: Un servicio o contenedor ejecuto un binario, archivo o conexion fuera de su perfil normal aprendido.
+    sensor: any
+    enabled: true
+    severity: medium
+    score: 65
+    action: observe
+    mitre: ["T1204", "T1059"]
+
+  - id: cryptominer_process
+    title: Proceso de mineria de criptomonedas
+    description: Se ejecuto un binario con nombre tipico de minero (xmrig, minerd, kinsing...). Es el ataque mas comun contra servidores expuestos.
+    sensor: execve
+    enabled: true
+    severity: high
+    score: 88
+    action: kill
+    mitre: ["T1496"]
+    match:
+      exec_regex: "(?i)(^|/)(xmrig|minerd|cpuminer|cgminer|nbminer|lolminer|t-rex|kdevtmpfsi|kinsing)[^/]*$"
+
+  - id: cryptominer_cmdline
+    title: Linea de comandos de mineria de criptomonedas
+    description: Argumentos tipicos de un minero (pool stratum, donate-level, RandomX/CryptoNight), aunque el binario este renombrado.
+    sensor: execve
+    enabled: true
+    severity: high
+    score: 90
+    action: kill
+    mitre: ["T1496"]
+    match:
+      args_regex: "(?i)(stratum\\+(tcp|ssl)://|--donate-level|cryptonight|randomx)"
+
+  - id: cryptominer_pool_connection
+    title: Conexion a puerto tipico de pool de mineria
+    description: Conexion saliente a una IP publica por un puerto habitual de pools Stratum. Confianza media; revisar antes de bloquear.
+    sensor: connect
+    enabled: true
+    severity: medium
+    score: 66
+    action: observe
+    mitre: ["T1496", "T1071"]
+    match:
+      dst_port_in: [3333, 3335, 14433, 14444, 45560, 45700]
+      public_ip_only: true
+
+  - id: service_persistence_exec
+    title: Servicio ejecuto un comando de persistencia o cuentas
+    description: Un servicio web o base de datos ejecuto crontab, systemctl, useradd, passwd o similares (crear tareas, servicios o usuarios).
+    sensor: execve
+    enabled: true
+    severity: high
+    score: 84
+    action: pause
+    mitre: ["T1053.003", "T1543.002", "T1136.001"]
+    match:
+      exec_regex: "(?i)/(crontab|systemctl|useradd|adduser|usermod|passwd|chpasswd|visudo|at)$"
+      parent_in: ["nginx", "apache2", "httpd", "php-fpm", "php", "php-cgi", "node", "nodejs", "java", "python", "python3", "gunicorn", "uwsgi", "ruby", "puma", "tomcat", "mysqld", "postgres"]
+
+  - id: persistence_file_change
+    title: Cambio en archivos de persistencia
+    description: Se creo o modifico una tarea cron, un servicio systemd, rc.local, profile.d o authorized_keys.
+    sensor: fim
+    enabled: true
+    severity: high
+    score: 86
+    action: observe
+    mitre: ["T1053.003", "T1543.002", "T1098.004", "T1037"]
+    match:
+      field_equals: {category: persistence}
+
+  - id: ransomware_canary_tampered
+    title: Archivo senuelo (canary) alterado
+    description: Un archivo trampa fue modificado, borrado o renombrado. Casi ninguna actividad legitima lo toca; senal fuerte de ransomware o de un intruso explorando.
+    sensor: fim
+    enabled: true
+    severity: critical
+    score: 97
+    action: observe
+    mitre: ["T1486", "T1485"]
+    match:
+      field_equals: {category: canary}
+
+  - id: ransomware_artifacts
+    title: Archivos o notas tipicas de ransomware
+    description: Un proceso mantiene abiertos archivos con extensiones o nombres de nota de rescate conocidos.
+    sensor: openat
+    enabled: true
+    severity: critical
+    score: 92
+    action: kill
+    mitre: ["T1486"]
+    match:
+      path_contains: [".lockbit", ".wncry", ".WNCRY", ".wnry", ".ryk", ".akira", ".locky", "README_TO_DECRYPT", "HOW_TO_DECRYPT", "DECRYPT_INSTRUCTIONS", "HOW_TO_RECOVER_FILES"]
+
+  - id: ssh_bruteforce
+    title: Fuerza bruta contra SSH
+    description: Muchos intentos fallidos de inicio de sesion SSH desde la misma IP en poco tiempo.
+    sensor: auth
+    enabled: true
+    severity: high
+    score: 74
+    action: observe
+    mitre: ["T1110.001", "T1110.003"]
+    match:
+      comm_in: ["sshd"]
+
+  - id: container_escape_tooling
+    title: Herramienta de escape de contenedor
+    description: Dentro de un contenedor se ejecuto nsenter, unshare, chroot o capsh, herramientas usadas para salir hacia el host.
+    sensor: execve
+    enabled: true
+    severity: high
+    score: 86
+    action: isolate
+    mitre: ["T1611"]
+    match:
+      container_only: true
+      exec_regex: "/(nsenter|unshare|chroot|capsh)$"
+
+  - id: container_escape_args
+    title: Tecnica de escape de contenedor
+    description: Argumentos asociados a escape (release_agent, core_pattern, sysrq-trigger, /proc/1/root, montaje de cgroup o discos del host).
+    sensor: execve
+    enabled: true
+    severity: critical
+    score: 93
+    action: isolate
+    mitre: ["T1611"]
+    match:
+      container_only: true
+      args_regex: "(release_agent|core_pattern|sysrq-trigger|/proc/1/root|mount\\s+.*(cgroup|/dev/sd|/dev/nvme|/dev/vd))"
+
+allowlist: []
