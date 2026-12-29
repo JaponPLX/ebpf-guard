@@ -378,6 +378,54 @@ class Storage:
             rows = self._conn.execute(sql, params).fetchall()
             return [self._hydrate_alert(r) for r in rows]
 
+    # Lo que hace que dos alertas sean "la misma" para una persona.
+    _GROUP_COLS = "rule, parent, comm, exec, container_id, action, status, simulated, agent, tenant"
+
+    def list_alert_groups(self, limit: int = 100, severity: str = "", status: str = "", search: str = "",
+                          tenant: str | None = None) -> list[dict]:
+        """Alertas iguales agrupadas: la mas reciente de cada grupo con `count` y `first_seen`."""
+        clauses, params = ["1 = 1"], []
+        for col, val in (("tenant", tenant), ("severity", severity or None), ("status", status or None)):
+            if val is not None:
+                clauses.append(f"{col} = ?")
+                params.append(val)
+        if search:
+            clauses.append("(parent LIKE ? OR exec LIKE ? OR rule LIKE ? OR container_id LIKE ? OR comm LIKE ? OR agent LIKE ?)")
+            params.extend([f"%{search}%"] * 6)
+        with self._lock:
+            groups = self._conn.execute(
+                f"""SELECT MAX(rowid) AS last_id, COUNT(*) AS n, MIN(ts) AS first_seen, MAX(ts) AS last_seen
+                    FROM alerts WHERE {' AND '.join(clauses)}
+                    GROUP BY {self._GROUP_COLS} ORDER BY last_id DESC LIMIT ?""",
+                (*params, int(limit)),
+            ).fetchall()
+            out = []
+            for g in groups:
+                row = self._conn.execute("SELECT * FROM alerts WHERE rowid = ?", (g["last_id"],)).fetchone()
+                out.append({**self._hydrate_alert(row), "count": g["n"], "first_seen": g["first_seen"], "last_seen": g["last_seen"]})
+            return out
+
+    def set_similar_status(self, alert: dict, status: str) -> int:
+        """Cambia el estado de las alertas abiertas del mismo grupo que `alert`. Devuelve cuantas."""
+        with self._lock:
+            rows = self._conn.execute(
+                """SELECT alert_id FROM alerts WHERE status = 'open' AND rule = ? AND parent = ? AND comm = ? AND exec = ?
+                   AND container_id = ? AND tenant = ? AND simulated = ?""",
+                (alert.get("rule", ""), alert.get("parent", ""), alert.get("comm", ""), alert.get("exec", ""),
+                 alert.get("container_id", ""), alert.get("tenant", ""),
+                 1 if alert.get("simulated") else 0),
+            ).fetchall()
+            for r in rows:
+                self.update_alert_status(r["alert_id"], status)
+            return len(rows)
+
+    def pending_would_actions(self, tenant: str | None = None) -> list[dict]:
+        """Lo que el simulacro habria cerrado o congelado de verdad y nadie ha revisado todavia."""
+        return [
+            g for g in self.list_alert_groups(limit=500, status="open", tenant=tenant)
+            if str(g.get("action", "")).startswith("would_") and not g.get("simulated")
+        ]
+
     def get_alerts_by_ids(self, alert_ids: list[str], tenant: str | None = None) -> list[dict]:
         if not alert_ids:
             return []

@@ -108,6 +108,10 @@
       <main class="content">
         <!-- 1. OVERVIEW -->
         <section class="tab-panel active" id="tab-overview">
+          <div class="card hidden" id="readiness-card">
+            <div class="card-header"><h3>Asistente de bloqueo</h3></div>
+            <div id="readiness-box"></div>
+          </div>
           <div class="kpi-grid">
             <div class="kpi-card">
               <div class="kpi-label">Eventos Analizados</div>
@@ -244,6 +248,7 @@
               <option value="resolved">Resuelta</option>
               <option value="false_positive">Falso Positivo</option>
             </select>
+            <label class="toggle-pill"><input type="checkbox" id="flt-alert-group" checked /><span>Agrupar repetidas</span></label>
             <button class="btn btn-sm" data-export="jsonl">Exportar JSONL</button>
             <button class="btn btn-sm" data-export="csv">Exportar CSV</button>
             <button class="btn btn-sm" data-download="/api/report?format=html&days=7" data-filename="ebpf-guard-informe-semanal.html">Informe semanal</button>
@@ -509,7 +514,7 @@
                 </label>
                 <label>
                   <span>Modelo IA</span>
-                  <input type="text" id="cfg-ai-model" placeholder="claude-sonnet-4-20250514" />
+                  <input type="text" id="cfg-ai-model" placeholder="claude-sonnet-5-6" />
                 </label>
                 <label>
                   <span>Endpoint OpenAI/Ollama (opcional)</span>

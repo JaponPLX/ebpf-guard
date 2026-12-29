@@ -14,6 +14,8 @@ import urllib.request
 from email.message import EmailMessage
 from typing import Callable
 
+from .explain import explain_alert
+
 SEVERITY_RANK = {"low": 1, "medium": 2, "high": 3, "critical": 4}
 
 
@@ -41,7 +43,7 @@ def _format_slack(alert: dict) -> dict:
         "text": (
             f"*[ebpf-guard | {sev}]* `{alert.get('rule')}` "
             f"| `{alert.get('parent')}({alert.get('ppid')})` -> `{alert.get('exec')}({alert.get('pid')})` "
-            f"| ambito=`{scope}` accion=`{alert.get('action')}`"
+            f"| ambito=`{scope}` accion=`{alert.get('action')}`\n{explain_alert(alert)['what']}"
         )
     }
 
@@ -101,6 +103,7 @@ def format_cef(alert: dict, version: str = "1.0.0") -> str:
         "dpid": alert.get("pid", ""),
         "suid": alert.get("uid", ""),
         "dst": alert.get("dst_ip", ""),
+        "dhost": alert.get("dst_host", ""),
         "dpt": alert.get("dst_port", "") or "",
         "cs1Label": "containerId",
         "cs1": alert.get("container_id", ""),
@@ -147,12 +150,12 @@ def format_text(alert: dict) -> str:
     if alert.get("container_id"):
         lines.append(f"Contenedor: {alert['container_id']}")
     if alert.get("dst_ip"):
-        lines.append(f"IP: {alert['dst_ip']}")
+        lines.append(f"IP: {alert['dst_ip']}" + (f" ({alert['dst_host']})" if alert.get("dst_host") else ""))
     lines.append(f"Accion: {alert.get('action', '')}")
     if alert.get("mitre"):
         lines.append(f"MITRE: {', '.join(alert['mitre'])}")
-    if alert.get("description"):
-        lines.append(str(alert["description"]))
+    info = explain_alert(alert)
+    lines += ["", f"Que paso: {info['what']}", f"Que hacer: {info['todo']}"]
     return "\n".join(lines)
 
 

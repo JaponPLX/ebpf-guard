@@ -141,6 +141,23 @@ class ThreatIntelMatcher:
                 "mitre": ["T1071.001", "T1105"],
             })
 
+        hosts = [str(h).lower().rstrip(".") for h in ev.get("dst_hosts") or [ev.get("dst_host") or ""]]
+        unsure = len(hosts) > 1  # varias webs comparten IP: no se puede asegurar a cual se conecto
+        for item in cfg.get("bad_domains", []) or []:
+            domain = str(item.get("domain", "") if isinstance(item, dict) else item).lower().strip(".")
+            host = next((h for h in hosts if domain and (h == domain or h.endswith("." + domain))), "")
+            if host:
+                matches.append({
+                    "indicator_type": "domain",
+                    "indicator": domain,
+                    "reason": f"Conexion a un dominio de la lista de amenazas ({host})" + (", en una IP compartida" if unsure else ""),
+                    "severity": "high" if unsure else "critical",
+                    "unsure": unsure,
+                    "score": 94,
+                    "mitre": ["T1071.001", "T1105"],
+                })
+                break
+
         feed = self.feed_ips()
         if dst_ip and dst_ip not in bad_ips and dst_ip in feed:
             matches.append({

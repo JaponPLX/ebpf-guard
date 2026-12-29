@@ -1,4 +1,5 @@
 """Motor central de ebpf-guard: sensores, reglas, correlacion, playbooks, FIM, IA, webhooks y SSE."""
+import datetime
 import os
 import queue
 import tempfile
@@ -15,15 +16,17 @@ from .baseline import BaselineProfiler
 from .central import CentralForwarder, default_agent_name
 from .correlation import CorrelationEngine
 from .doctor import run_diagnostics
+from .explain import explain_alert
 from .enrichment import enrich_event, proc_identity
 from .fim import FileIntegrityMonitor
 from .forensics import capture_process_forensics
 from .integrations import WebhookNotifier
 from .logger import log_line, now
 from .playbooks import PlaybookEngine
-from .policy import PolicyManager
+from .policy import GENERIC_PROGRAMS, PolicyManager, event_program
 from .response import ResponseController
-from .rules import RuleEngine, _build_alert
+from .rules import RuleEngine, _build_alert, canonical_name
+from .sensors.dns import DnsWatcher
 from .sensors.ebpf_bcc import EbpfSensor
 from .sensors.procmon import ProcMonSensor
 from .sensors.simulator import AttackSimulator
@@ -110,6 +113,7 @@ class GuardEngine:
         self._backend_name = "idle"
         self._backend_error = ""
         self._kernel_enforce_active = False
+        self.dns = DnsWatcher()
         self.simulator = AttackSimulator(on_event=self.process_event)
 
     # --- Pub/Sub SSE ---
@@ -132,6 +136,8 @@ class GuardEngine:
         msg = {"type": event_type, "data": data}
         with self._sub_lock:
             subs = list(self._subscribers)
+        if event_type == "alert_updated":
+            msg = {"type": event_type, "data": {**data, "explain": explain_alert(data)}}
         for q, tenant in subs:
             if tenant is not None:
                 # Aislamiento tambien en el stream en vivo: cada suscriptor solo
@@ -192,7 +198,12 @@ class GuardEngine:
         ev.setdefault("ts", now())
         ev = enrich_event(ev, use_proc=not ev.get("simulated"))
 
-        policy_data = self.policy.get_policy()
+        if ev.get("dst_ip") and not ev.get("dst_host") and not ev.get("simulated"):
+            names = self.dns.lookup(ev["dst_ip"])
+            if names:
+                ev["dst_host"], ev["dst_hosts"] = names[0], names
+
+        policy_data = self.policy.snapshot()  # solo lectura
         ev["tenant"] = policy_data.get("settings", {}).get("tenant", "")
         # --- Identidad del agente de IA responsable de este evento ---
         ev["agent_id"] = ai_agents.resolve_agent_id(ev, policy_data)
@@ -286,7 +297,7 @@ class GuardEngine:
                     f"ambito={alert['container_runtime']} accion={alert['action']}"
                 )
 
-            self._publish("alert", alert)
+            self._publish("alert", {**alert, "explain": explain_alert(alert)})
             if alert.get("severity") != "low":
                 self.ai_worker.enqueue(alert)  # el uso rutinario no gasta llamadas a la IA
             self.webhooks.enqueue(alert)
@@ -369,11 +380,35 @@ class GuardEngine:
             self._publish("alert_updated", updated)
         return updated
 
-    def allowlist_from_alert(self, alert_id: str, actor: str = "operator") -> dict | None:
+    def allowlist_from_alert(self, alert_id: str, actor: str = "operator", scope: str = "exact", hours: float = 0) -> dict | None:
+        """Marca una alerta como normal.
+
+        scope: exact (este caso concreto) | program (este programa en esta regla) |
+        always (este programa en todas las reglas). `hours` > 0 la hace temporal.
+        """
         alert = self.storage.get_alert(alert_id)
         if not alert:
             return None
+        if scope not in ("exact", "program", "always"):
+            raise ValueError("Alcance invalido: usa exact, program o always.")
+        program = event_program({**alert, "fname": alert.get("exec", "")})
+        if scope != "exact":
+            if not program:
+                raise ValueError("No se sabe que programa fue: usa solo este caso.")
+            if scope == "always" and not program.startswith("/"):
+                raise ValueError("No se conoce la ruta de ese programa y el nombre se puede falsificar: usa solo este caso.")
+            if scope == "always" and canonical_name(os.path.basename(program)) in GENERIC_PROGRAMS:
+                raise ValueError(
+                    f"'{os.path.basename(program)}' lo usan tambien los atacantes: ignorarlo siempre te dejaria sin proteccion. "
+                    "Elige solo este caso.")
         entry = self.policy.add_allowlist({
+            "rule": "*" if scope == "always" else alert.get("rule", "*"),
+            "parent": "" if scope == "always" else alert.get("parent", ""),
+            "program": program,
+            "hours": hours,
+            "note": f"Creada desde alerta {alert_id}",
+        } if scope != "exact" else {
+            "hours": hours,
             "rule": alert.get("rule", "*"),
             "parent": alert.get("parent", ""),
             "exec": alert.get("exec", ""),
@@ -381,12 +416,54 @@ class GuardEngine:
             "dst_ip": alert.get("dst_ip", ""),
             "note": f"Creada desde alerta {alert_id}",
         })
+        similar = 0
+        for other in self.storage.list_alert_groups(limit=500, status="open", tenant=alert.get("tenant", "")):
+            if self.policy.is_allowlisted(other["rule"], {**other, "fname": other.get("exec", ""), "pcomm": other.get("parent", "")}):
+                similar += self.storage.set_similar_status(other, "false_positive")
         updated = self.storage.update_alert_status(alert_id, "false_positive")
         self.storage.add_audit(actor, "allowlist_add", entry["id"], f"rule={entry['rule']} exec={entry['exec']}")
         if updated:
             self._publish("alert_updated", updated)
         self._publish("policy_updated", self.policy.get_policy())
-        return {"entry": entry, "alert": updated}
+        return {"entry": entry, "alert": updated, "similar": similar}
+
+    # --- Asistente para pasar del simulacro al bloqueo real ---
+    MIN_DRYRUN_DAYS = 3
+
+    def readiness(self, tenant: str | None = None) -> dict:
+        """Que falta para activar el bloqueo: lo que se habria cerrado sin revisar y los dias de simulacro."""
+        settings = self.policy.get_policy().get("settings", {})
+        pending = self.storage.pending_would_actions(tenant=tenant)
+        days = 0.0
+        since = str(settings.get("dryrun_since") or "")
+        if since:
+            try:
+                days = max(0.0, (datetime.datetime.now() - datetime.datetime.fromisoformat(since)).total_seconds() / 86400)
+            except ValueError:
+                since = ""
+        mode = settings.get("mode", "observe")
+        return {
+            "mode": mode,
+            "since": since,
+            "days": round(days, 1),
+            "min_days": self.MIN_DRYRUN_DAYS,
+            "pending": [{**p, "explain": explain_alert(p)} for p in pending],
+            "ready": mode == "dryrun" and not pending and days >= self.MIN_DRYRUN_DAYS,
+            "enforce_scope": settings.get("enforce_scope", "containers"),
+        }
+
+    def activate_enforce(self, actor: str = "operator", tenant: str | None = None, accept_short: bool = False) -> dict:
+        state = self.readiness(tenant=tenant)
+        if state["mode"] != "dryrun":
+            raise ValueError("Primero usa el modo simulacro unos dias.")
+        if state["pending"]:
+            raise ValueError(f"Quedan {len(state['pending'])} programa(s) por revisar.")
+        if state["days"] < state["min_days"] and not accept_short:
+            raise ValueError(f"Solo llevas {state['days']} dias de simulacro; se recomiendan {state['min_days']}.")
+        self.policy.update_settings({"mode": "enforce"})
+        self.storage.add_audit(actor, "enforce_activated", "settings", f"dias de simulacro={state['days']}")
+        self._publish("status", self.get_status())
+        return self.readiness(tenant=tenant)
 
     def run_simulation(self, scenario_id: str, learn_baseline: bool = False, delay_s: float = 0.08, actor: str = "operator") -> dict:
         prev_mode = self.policy.get_policy().get("settings", {}).get("mode", "observe")
@@ -507,6 +584,8 @@ class GuardEngine:
 
             pol = self.policy.get_policy()
             settings = pol.get("settings", {})
+            if settings.get("mode") == "dryrun" and not settings.get("dryrun_since"):
+                settings = self.policy.update_settings({"mode": "dryrun"})
             lists = pol.get("lists", {})
 
             if target == "ebpf":
@@ -527,6 +606,9 @@ class GuardEngine:
                     self._kernel_enforce_active = False
                     self._backend_error = f"eBPF no disponible ({type(exc).__name__}: {exc}); usando ProcMon."
                     target = "procmon"
+
+            if target in ("ebpf", "procmon"):
+                self.dns.start()
 
             if target == "procmon":
                 sensor = ProcMonSensor(on_event=self.process_event)
@@ -571,6 +653,7 @@ class GuardEngine:
             self._stop_sensor_unlocked()
             self._backend_name = "idle"
         self.fim.stop()
+        self.dns.stop()
         self.authwatch.stop()
         self.feeds.stop()
         self.storage.close()
@@ -598,6 +681,7 @@ class GuardEngine:
             "backend_error": backend_error,
             "simulator_auto": self.simulator.auto_running,
             "fim_running": self.fim.running,
+            "dns_running": self.dns.active,
             "auth_watch_running": self.authwatch.running,
             "blocked_ips": self.ip_blocker.blocked_ips() if local else [],
             "mode": settings.get("mode", "observe"),

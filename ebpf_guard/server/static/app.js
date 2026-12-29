@@ -21,10 +21,16 @@ function esc(val) {
 }
 
 function toast(msg, kind = "info") {
+  const box = $("toast-container");
+  // El mismo aviso repetido suma en el que ya esta en pantalla.
+  const same = [...box.children].find((x) => x.dataset.msg === msg);
+  const times = same ? Number(same.dataset.times) + 1 : 1;
+  if (same) same.remove();
   const el = document.createElement("div");
   el.className = `toast ${kind}`;
-  el.textContent = msg;
-  const box = $("toast-container");
+  el.textContent = times > 1 ? `${msg} (x${times})` : msg;
+  el.dataset.msg = msg;
+  el.dataset.times = times;
   box.appendChild(el);
   // Una rafaga de alertas no debe tapar la consola: solo se ven los ultimos avisos.
   while (box.children.length > 4) box.firstElementChild.remove();
@@ -358,6 +364,115 @@ function renderIncidents() {
 }
 
 /* --- Alerts & Forensic Inspector --- */
+const targetOf = (a) => (a.dst_host ? `${a.dst_host} (${a.exec})` : a.exec);
+const countBadge = (a) => (a.count > 1 ? ` <span class="count-badge" title="Desde ${esc(a.first_seen || "")}">${esc(a.count)} veces</span>` : "");
+
+function explainBox(a) {
+  const x = a.explain;
+  if (!x) return "";
+  const repeated = a.count > 1 ? ` Ocurrió <strong>${esc(a.count)} veces</strong> desde ${esc((a.first_seen || "").replace("T", " "))}.` : "";
+  return `<div class="explain-box explain-${esc(a.severity)}">
+      <div class="explain-level">${esc(x.level)}</div>
+      <div><strong>Qué pasó:</strong> ${esc(x.what)}${repeated}</div>
+      <div><strong>Por qué importa:</strong> ${esc(x.why)}</div>
+      <div><strong>Qué hacer:</strong> ${esc(x.todo)}</div>
+      <div class="muted">${esc(x.done)}</div>
+    </div>`;
+}
+
+const NORMAL_OPTIONS = {
+  "exact|24": "Solo este caso, durante 24 horas",
+  "exact|0": "Solo este caso, para siempre",
+  "program|0": "Este programa, en este tipo de aviso",
+  "always|0": "Este programa, en casi todos los avisos",
+};
+
+async function markNormal(alertId, option) {
+  const [scope, hours] = option.split("|");
+  const res = await api(`/api/alerts/${encodeURIComponent(alertId)}/allowlist`, {
+    method: "POST",
+    body: JSON.stringify({ scope, hours: Number(hours) }),
+  });
+  toast(res.similar > 1 ? `Anotado como normal (${res.similar} avisos)` : "Anotado como normal", "ok");
+  await refreshAlerts();
+  loadReadiness();
+}
+
+/* --- Asistente para activar el bloqueo --- */
+async function loadReadiness() {
+  const box = $("readiness-box");
+  let r;
+  try {
+    r = await api("/api/readiness");
+  } catch (err) {
+    $("readiness-card").classList.add("hidden");
+    return;
+  }
+  $("readiness-card").classList.remove("hidden");
+  const where = r.enforce_scope === "all" ? "en todo el equipo" : "dentro de los contenedores (en tu equipo solo avisa, salvo excepciones)";
+  if (r.mode === "enforce") {
+    box.innerHTML = `<p><strong>El bloqueo está activado</strong> ${where}.</p>
+      <button class="btn btn-sm" id="ready-dryrun">Volver al simulacro</button>`;
+  } else if (r.mode !== "dryrun") {
+    box.innerHTML = `<p>Ahora mismo ebpf-guard solo avisa. Antes de bloquear, haz un simulacro de unos días: no cierra nada y anota lo que habría cerrado.</p>
+      <button class="btn btn-accent btn-sm" id="ready-dryrun">Empezar simulacro</button>`;
+  } else {
+    const short = r.days < r.min_days;
+    box.innerHTML = `
+      <p>Llevas <strong>${esc(r.days)}</strong> de ${esc(r.min_days)} días de simulacro.
+      ${r.pending.length ? `Habría actuado sobre esto. <strong>¿Lo reconoces?</strong>` : `No queda nada por revisar.`}</p>
+      ${r.pending
+        .map(
+          (p) => `<div class="rule-item ready-item">
+            <div><strong>${esc(p.explain.what)}</strong>${countBadge(p)}
+              <div class="muted mono">${esc(p.parent || "-")} -> ${esc(targetOf(p))}</div>
+              <div class="muted">${esc(p.explain.done)}</div></div>
+            <div class="ready-actions">
+              <button class="btn btn-ok btn-sm" data-ready-ok="${esc(p.alert_id)}">Es mío, no lo cierres</button>
+              <button class="btn btn-danger btn-sm" data-ready-no="${esc(p.alert_id)}">No es mío, ciérralo si vuelve</button>
+            </div></div>`
+        )
+        .join("")}
+      ${!r.pending.length && short ? `<label class="ready-short"><input type="checkbox" id="ready-short" /> Entiendo que han pasado pocos días y puede cerrar algo mío</label>` : ""}
+      <button class="btn btn-accent btn-sm" id="ready-activate" ${r.pending.length || short ? "disabled" : ""}>Activar el bloqueo ${where.startsWith("en todo") ? "en todo el equipo" : "en contenedores"}</button>`;
+  }
+  const on = (id, event, fn) => {
+    const el = box.querySelector(`#${id}`);
+    if (el) el.addEventListener(event, () => Promise.resolve(fn(el)).catch((err) => toast(err.message, "critical")));
+  };
+  on("ready-dryrun", "click", async () => {
+    renderStatus((await api("/api/settings", { method: "PATCH", body: JSON.stringify({ mode: "dryrun" }) })).status);
+    loadReadiness();
+  });
+  on("ready-short", "change", (el) => {
+    box.querySelector("#ready-activate").disabled = !el.checked;
+  });
+  on("ready-activate", "click", async () => {
+    const accept = box.querySelector("#ready-short");
+    await api("/api/enforce/activate", { method: "POST", body: JSON.stringify({ accept_short: !!(accept && accept.checked) }) });
+    toast("Bloqueo activado", "ok");
+    renderStatus(await api("/api/status"));
+    loadReadiness();
+  });
+  box.querySelectorAll("[data-ready-ok]").forEach((b) =>
+    b.addEventListener("click", () => markNormal(b.dataset.readyOk, "exact|0").catch((err) => toast(err.message, "critical")))
+  );
+  box.querySelectorAll("[data-ready-no]").forEach((b) =>
+    b.addEventListener("click", async () => {
+      try {
+        await api(`/api/alerts/${encodeURIComponent(b.dataset.readyNo)}/status`, {
+          method: "POST",
+          body: JSON.stringify({ status: "acknowledged", similar: true }),
+        });
+        await refreshAlerts();
+        loadReadiness();
+      } catch (err) {
+        toast(err.message, "critical");
+      }
+    })
+  );
+}
+
 function renderAlerts() {
   const recentBody = $("overview-recent-body");
   recentBody.innerHTML = state.alerts.slice(0, 7)
@@ -366,7 +481,7 @@ function renderAlerts() {
         <td class="mono">${esc(shortTime(a.ts))}</td>
         <td>${sevBadge(a.severity)}</td>
         <td class="mono">${esc(a.rule)}</td>
-        <td class="mono">${esc(a.parent || "-")} -> ${esc(a.exec)}</td>
+        <td class="mono">${esc(a.parent || "-")} -> ${esc(targetOf(a))}${countBadge(a)}</td>
         <td>${scopeBadge(a)}</td>
         <td><span class="tag">${esc(a.action)}</span></td>
         <td><button class="btn btn-sm">Inspeccionar</button></td>
@@ -381,7 +496,7 @@ function renderAlerts() {
         <td class="mono">${esc(shortTime(a.ts))}</td>
         <td>${sevBadge(a.severity)}</td>
         <td class="mono">${esc(a.rule)}</td>
-        <td class="mono">${esc(a.parent || "-")} -> ${esc(a.exec)}</td>
+        <td class="mono">${esc(a.parent || "-")} -> ${esc(targetOf(a))}${countBadge(a)}</td>
         <td>${scopeBadge(a)}</td>
         <td><span class="tag">${esc(a.action)}</span></td>
         <td><span class="tag">${esc(a.status)}</span></td>
@@ -429,6 +544,13 @@ function renderInspector() {
       <span class="mono muted">#${esc(a.alert_id)}</span>
     </div>
     <h3 style="margin:0">${esc(a.title || a.rule)}</h3>
+    ${explainBox(a)}
+    <div class="normal-row">
+      <select id="normal-option" aria-label="Qué ignorar">
+        ${Object.entries(NORMAL_OPTIONS).map(([v, t]) => `<option value="${v}">${t}</option>`).join("")}
+      </select>
+      <button class="btn btn-ok btn-sm" id="btn-allowlist-alert">Esto es normal</button>
+    </div>
     <p class="muted" style="margin:0">${esc(a.description || "")}</p>
     <div style="display:flex;gap:6px;flex-wrap:wrap">${mitre} ${scopeBadge(a)}</div>
 
@@ -437,7 +559,7 @@ function renderInspector() {
     <div class="mono" style="font-size:12px;line-height:1.6">
       <div><strong>Ejecutable / Objetivo:</strong> ${esc(a.exec)}</div>
       ${a.args ? `<div><strong>Args:</strong> ${esc(a.args)}</div>` : ""}
-      ${a.dst_ip ? `<div><strong>Destino TCP:</strong> ${esc(a.dst_ip)}:${esc(a.dst_port)}</div>` : ""}
+      ${a.dst_ip ? `<div><strong>Destino TCP:</strong> ${esc(a.dst_ip)}:${esc(a.dst_port)}${a.dst_host ? ` | <strong>Nombre:</strong> ${esc((a.dst_hosts || [a.dst_host]).join(", "))}` : ""}</div>` : ""}
       <div><strong>PID / PPID / UID:</strong> ${esc(a.pid)} / ${esc(a.ppid)} / ${esc(a.uid)}</div>
       <div><strong>Acción:</strong> ${esc(a.action)} | <strong>Estado:</strong> ${esc(a.status)}</div>
     </div>
@@ -481,7 +603,6 @@ function renderInspector() {
       <button class="btn btn-sm" data-act="resume">Reanudar</button>
       <button class="btn btn-warn btn-sm" data-act="isolate">Aislar red</button>
       <button class="btn btn-sm" data-act="unisolate">Quitar aislamiento</button>
-      <button class="btn btn-ok btn-sm" id="btn-allowlist-alert">Allowlist</button>
       <button class="btn btn-sm" id="btn-resolve-alert">Resolver</button>
     </div>
   `;
@@ -508,9 +629,11 @@ function renderInspector() {
   });
 
   $("btn-allowlist-alert").addEventListener("click", async () => {
-    const res = await api(`/api/alerts/${encodeURIComponent(a.alert_id)}/allowlist`, { method: "POST", body: "{}" });
-    if (res.alert) upsertAlertLocal(res.alert);
-    toast("Excepción añadida a allowlist", "ok");
+    try {
+      await markNormal(a.alert_id, $("normal-option").value);
+    } catch (err) {
+      toast(err.message, "critical");
+    }
   });
 
   $("btn-resolve-alert").addEventListener("click", async () => {
@@ -529,7 +652,22 @@ function renderInspector() {
   });
 }
 
+const groupKey = (a) =>
+  [a.rule, a.parent, a.comm, a.exec, a.container_id, a.action, a.status, !!a.simulated, a.agent, a.tenant].join("\u0001");
+
 function upsertAlertLocal(alert) {
+  // Las respuestas de una accion no traen explicacion ni recuento: se conservan los que ya habia.
+  const old = state.alerts.find((x) => x.alert_id === alert.alert_id);
+  if (old) alert = { explain: old.explain, count: old.count, first_seen: old.first_seen, ...alert };
+  else if ($("flt-alert-group").checked) {
+    const same = state.alerts.findIndex((x) => groupKey(x) === groupKey(alert));
+    if (same >= 0) {
+      const g = state.alerts[same];
+      state.alerts.splice(same, 1);
+      alert = { ...alert, count: (g.count || 1) + 1, first_seen: g.first_seen || g.ts };
+      if (state.selectedAlertId === g.alert_id) state.selectedAlertId = alert.alert_id;
+    }
+  }
   const idx = state.alerts.findIndex((x) => x.alert_id === alert.alert_id);
   if (idx >= 0) state.alerts[idx] = alert;
   else state.alerts.unshift(alert);
@@ -643,10 +781,10 @@ function renderAllowlist(items) {
     .map(
       (x) => `<div class="rule-item" style="margin-bottom:8px">
         <div class="rule-item-top">
-          <div class="mono"><strong>${esc(x.rule)}</strong> | parent=${esc(x.parent || "*")} | exec=${esc(x.exec || "*")}</div>
+          <div class="mono"><strong>${esc(x.rule)}</strong> | parent=${esc(x.parent || "*")} | exec=${esc(x.exec || "*")}${x.program ? ` | programa=${esc(x.program)}` : ""}</div>
           <button class="btn btn-danger btn-sm" data-del-allow="${esc(x.id)}">Eliminar</button>
         </div>
-        <div class="muted">${esc(x.note || "")} (${esc(x.created_at || "")})</div>
+        <div class="muted">${esc(x.note || "")} (${esc(x.created_at || "")})${x.expires_at ? ` | caduca ${esc(x.expires_at.replace("T", " "))}` : ""}</div>
       </div>`
     )
     .join("");
@@ -840,7 +978,7 @@ async function refreshAlerts() {
     status: $("flt-alert-status").value,
     search: $("flt-alert-search").value,
   });
-  const res = await api(`/api/alerts?${qs}`);
+  const res = await api(`${$("flt-alert-group").checked ? "/api/alert-groups" : "/api/alerts"}?${qs}`);
   state.alerts = res.items || [];
   renderAlerts();
 }
@@ -905,7 +1043,7 @@ async function refreshAll() {
     const [st, pol] = await Promise.all([api("/api/status"), api("/api/policy")]);
     renderStatus(st);
     syncIntegrationForm(pol.policy.settings || {});
-    await Promise.all([refreshAlerts(), refreshEvents(), loadAiAgents()]);
+    await Promise.all([refreshAlerts(), refreshEvents(), loadAiAgents(), loadReadiness()]);
     if (state.activeTab === "topology") loadTopologyAndIncidents();
     if (state.activeTab === "intel") loadMitreFimIntel();
   } catch (err) {
@@ -950,7 +1088,7 @@ async function connectSSE() {
     upsertAlertLocal(a);
     api("/api/status").then(renderStatus).catch(() => {});
     if (a.severity === "critical" || a.severity === "high") {
-      toast(`Alerta ${a.severity.toUpperCase()}: ${a.rule} (${a.exec})`, "critical");
+      toast(a.explain ? a.explain.what : `Alerta: ${a.rule}`, "critical");
     }
   });
   es.addEventListener("alert_updated", (e) => {
@@ -986,9 +1124,20 @@ $("ctrl-backend").addEventListener("change", async (e) => {
 });
 
 $("ctrl-mode").addEventListener("change", async (e) => {
-  const res = await api("/api/settings", { method: "PATCH", body: JSON.stringify({ mode: e.target.value }) });
+  const mode = e.target.value;
+  if (mode === "enforce") {
+    // Bloquear puede cerrar programas legitimos: se activa desde el asistente, despues de revisar.
+    e.target.value = state.status.mode || "observe";
+    switchTab("overview");
+    await loadReadiness();
+    $("readiness-card").scrollIntoView({ behavior: "smooth" });
+    toast("Actívalo desde el Asistente de bloqueo", "info");
+    return;
+  }
+  const res = await api("/api/settings", { method: "PATCH", body: JSON.stringify({ mode }) });
   renderStatus(res.status);
-  toast(`Modo cambiado a ${e.target.value}`, "ok");
+  toast(`Modo cambiado a ${mode}`, "ok");
+  loadReadiness();
 });
 
 $("ctrl-include-host").addEventListener("change", async (e) => {
@@ -1148,7 +1297,7 @@ $("btn-pause-stream").addEventListener("click", () => {
   $("btn-pause-stream").textContent = state.streamPaused ? "Reanudar Stream" : "Pausar Stream";
 });
 
-["flt-alert-search", "flt-alert-severity", "flt-alert-status"].forEach((id) => {
+["flt-alert-search", "flt-alert-severity", "flt-alert-status", "flt-alert-group"].forEach((id) => {
   $(id).addEventListener("input", refreshAlerts);
   $(id).addEventListener("change", refreshAlerts);
 });

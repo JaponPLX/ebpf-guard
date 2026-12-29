@@ -113,10 +113,18 @@ def _build_parser() -> argparse.ArgumentParser:
     exp_p.add_argument("--limit", type=int, default=1000, help="Maximo de alertas")
     exp_p.add_argument("--output", default="", help="Archivo destino (stdout si se omite)")
 
-    svc_p = sub.add_parser("install-service", help="Genera archivo systemd unit para ejecutar como servicio")
-    svc_p.add_argument("--workdir", default=str(Path.cwd()), help="Directorio de trabajo del servicio")
+    svc_p = sub.add_parser("install-service", help="Arranque automatico: instala ebpf-guard como servicio de systemd")
+    svc_p.add_argument("--install", action="store_true", help="Instalar y arrancar ahora (con sudo). Sin esto solo muestra el archivo")
     svc_p.add_argument("--port", type=int, default=8765, help="Puerto de la Consola Web")
-    svc_p.add_argument("--output", default="", help="Ruta destino (por defecto imprime en stdout)")
+    svc_p.add_argument("--output", default="", help="Guardar el archivo del servicio en esta ruta")
+    svc_p.add_argument("--root", default="", help="Preparar los archivos en esta carpeta (para crear paquetes)")
+    svc_p.add_argument("--unit-dir", default="/etc/systemd/system", help="Carpeta de la unidad, junto con --root")
+
+    sub.add_parser("uninstall-service", help="Quita el servicio (conserva configuracion e historial)")
+
+    ea_p = sub.add_parser("ensure-admin", help="Crea el primer administrador si no existe (lo usa el servicio)")
+    ea_p.add_argument("--users", required=True)
+    ea_p.add_argument("--token-file", required=True)
 
     ub_p = sub.add_parser("unblock-ip", help="Quita el bloqueo iptables de una IP bloqueada por fuerza bruta SSH")
     ub_p.add_argument("ip", help="Direccion IP a desbloquear")
@@ -425,27 +433,17 @@ def _cmd_unblock_ip(args) -> None:
 
 
 def _cmd_install_service(args) -> None:
-    unit = f"""[Unit]
-Description=ebpf-guard Runtime Security & SOC Console
-After=network-online.target docker.service containerd.service
-Wants=network-online.target
+    from . import service
 
-[Service]
-Type=simple
-WorkingDirectory={args.workdir}
-ExecStart={sys.executable} -m ebpf_guard ui --mode auto --host 127.0.0.1 --port {args.port}
-Restart=on-failure
-RestartSec=3
-AmbientCapabilities=CAP_BPF CAP_SYS_ADMIN CAP_KILL
-
-[Install]
-WantedBy=multi-user.target
-"""
-    if args.output:
-        Path(args.output).write_text(unit, encoding="utf-8")
+    if args.install:
+        service.install(port=args.port)
+    elif args.root:
+        print(f"[+] Archivos preparados: {service.install_files(args.root, args.port, args.unit_dir)}")
+    elif args.output:
+        Path(args.output).write_text(service.unit_text(args.port), encoding="utf-8")
         print(f"[+] Archivo systemd generado en {args.output}")
     else:
-        sys.stdout.write(unit)
+        sys.stdout.write(service.unit_text(args.port))
 
 
 def main(argv=None):
@@ -490,6 +488,19 @@ def main(argv=None):
 
     if args.command == "install-service":
         _cmd_install_service(args)
+        return
+
+    if args.command == "uninstall-service":
+        from . import service
+
+        service.uninstall()
+        return
+
+    if args.command == "ensure-admin":
+        from . import service
+
+        if service.ensure_admin(args.users, args.token_file):
+            print(f"[+] Administrador creado. Su clave esta en {args.token_file}")
         return
 
     if args.command == "unblock-ip":

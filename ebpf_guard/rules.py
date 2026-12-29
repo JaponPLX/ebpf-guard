@@ -7,7 +7,7 @@ from typing import Optional
 
 from .enrichment import normalize_ip, read_cgroup_context
 from .logger import now
-from .policy import PolicyManager
+from .policy import PolicyManager, event_program
 from .threat_intel import ThreatIntelMatcher
 
 SHELLS = {"sh", "bash", "dash", "ash", "zsh", "ksh", "csh", "tcsh", "fish", "busybox"}
@@ -117,6 +117,8 @@ def _build_alert(rule_cfg: dict, ev: dict) -> dict:
         "euid": int(ev.get("euid", ev.get("uid", 0))),
         "parent": ev.get("pcomm", ""),
         "comm": ev.get("comm", ""),
+        "program": event_program(ev),
+        "dst_host": ev.get("dst_host", ""),
         "exec": ev.get("fname", ""),
         "args": ev.get("args", ""),
         "dst_ip": ev.get("dst_ip", ""),
@@ -295,7 +297,8 @@ class RuleEngine:
             interpreters = set(lists.get("shells", SHELLS)) | {
                 "python", "python3", "node", "nodejs", "perl", "ruby", "php",
             }
-            if base in interpreters or comm in interpreters:
+            # En eBPF el evento sale ANTES del exec: comm es quien lanza (bash), no lo lanzado (rm /tmp/x).
+            if base in interpreters or (comm in interpreters and ev.get("source") != "ebpf"):
                 toks = str(ev.get("args", "")).split()
                 for tok in toks[1:]:
                     if tok.startswith("-"):
@@ -340,6 +343,15 @@ class RuleEngine:
         if rule_id == "deleted_binary_exec":
             return sensor == "execve" and bool(ev.get("deleted")) and (in_cont or include_host)
 
+        if rule_id in ("ransomware_behavior", "mass_file_changes"):
+            if sensor != "files" or not (in_cont or include_host):
+                return False
+            # Se exige la ruta exacta: llamar "gzip" a un programa malicioso no lo libra. En un
+            # contenedor la ruta la elige el atacante, asi que alli no se confia en ninguna.
+            trusted = not in_cont and str(ev.get("exe") or "") in set(lists.get("trusted_file_tools", []))
+            wanted = "replaced" if rule_id == "ransomware_behavior" else "mass"
+            return ev.get("pattern") == wanted and not trusted
+
         if rule_id == "fim_tampering":
             # Persistencia y canarios tienen reglas propias, mas especificas
             return sensor == "fim" and ev.get("category", "integrity") == "integrity"
@@ -348,7 +360,7 @@ class RuleEngine:
 
     def evaluate_event(self, ev: dict) -> list[dict]:
         """Retorna una lista de alertas disparadas por reglas e IOCs."""
-        policy = self.policy_manager.get_policy()
+        policy = self.policy_manager.snapshot()
         lists = policy.get("lists", {})
         settings = policy.get("settings", {})
         private_prefixes = list(lists.get("private_cidrs", []))
@@ -379,6 +391,8 @@ class RuleEngine:
                 alert["mitre"] = sorted({*alert["mitre"], *(m for h in ioc_hits for m in h["mitre"])})
                 alert["description"] = "; ".join(h["reason"] for h in ioc_hits)
                 alert["ioc_matches"] = ioc_hits
+                if all(h.get("unsure") for h in ioc_hits):
+                    alert["recommended_action"] = "observe"
                 alerts.append(alert)
                 continue
 

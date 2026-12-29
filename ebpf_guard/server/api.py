@@ -15,6 +15,7 @@ from .. import compliance as compliance_mod
 from .. import report as report_mod
 from ..auth import ROLE_RANK, AuthManager, required_role
 from ..doctor import run_diagnostics
+from ..explain import explain_alert
 from ..forensics import render_incident_markdown
 from ..rules import compute_mitre_matrix
 from ..sensors.simulator import SCENARIOS
@@ -397,6 +398,19 @@ class GuardRequestHandler(BaseHTTPRequestHandler):
                 )
             })
             return
+        if path == "/api/alert-groups":
+            items = self.engine.storage.list_alert_groups(
+                limit=self._int_param(qs, "limit", 100, 1, 500), severity=qs.get("severity", [""])[0],
+                status=qs.get("status", [""])[0], search=qs.get("search", [""])[0], tenant=self._tenant_scope(),
+            )
+            self._send_json(200, {"items": [{**a, "explain": explain_alert(a)} for a in items]})
+            return
+        if path == "/api/readiness":
+            if not self._is_local_operator():
+                self._send_json(403, {"error": "Solo quien administra este servidor puede verlo"})
+                return
+            self._send_json(200, self.engine.readiness(tenant=self._tenant_scope()))
+            return
         if path == "/api/alerts":
             limit = self._int_param(qs, "limit", 120, 1, 2000)
             severity = qs.get("severity", [""])[0]
@@ -484,7 +498,7 @@ class GuardRequestHandler(BaseHTTPRequestHandler):
             if not item:
                 self._send_json(404, {"error": "Alerta no encontrada"})
             else:
-                self._send_json(200, item)
+                self._send_json(200, {**item, "explain": explain_alert(item)})
             return
         if path == "/api/policy":
             self._send_json(200, {
@@ -645,6 +659,16 @@ class GuardRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"results": res})
             return
 
+        if path == "/api/enforce/activate":
+            try:
+                res = self.engine.activate_enforce(
+                    actor=self.actor, tenant=self._tenant_scope(), accept_short=body.get("accept_short") is True)
+            except ValueError as exc:
+                self._send_json(409, {"error": str(exc)})
+                return
+            self._send_json(200, res)
+            return
+
         if path == "/api/allowlist":
             try:
                 entry = self.engine.policy.add_allowlist(body)
@@ -754,6 +778,8 @@ class GuardRequestHandler(BaseHTTPRequestHandler):
                 if st not in ("open", "acknowledged", "contained", "resolved", "false_positive"):
                     self._send_json(400, {"error": "Estado invalido"})
                     return
+                if body.get("similar") is True:
+                    self.engine.storage.set_similar_status(self.engine.storage.get_alert(alert_id) or {}, st)
                 updated = self.engine.set_alert_status(alert_id, st, actor=self.actor)
                 if not updated:
                     self._send_json(404, {"error": "Alerta no encontrada"})
@@ -762,7 +788,12 @@ class GuardRequestHandler(BaseHTTPRequestHandler):
                 return
 
             if verb == "allowlist":
-                res = self.engine.allowlist_from_alert(alert_id, actor=self.actor)
+                try:
+                    res = self.engine.allowlist_from_alert(
+                        alert_id, actor=self.actor, scope=str(body.get("scope") or "exact"), hours=body.get("hours") or 0)
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
                 if not res:
                     self._send_json(404, {"error": "Alerta no encontrada"})
                     return

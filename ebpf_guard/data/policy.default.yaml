@@ -7,6 +7,7 @@ settings:
   enforce_scope: containers   # containers: en el host solo se avisa | all: tambien mata/pausa en el host
   host_enforce_rules:         # excepciones: estas reglas SI actuan en el host aunque el ambito sea containers
     - cryptominer_process
+    - ransomware_behavior       # solo lo congela: se puede reanudar
   relax_user_session: true    # terminal/escritorio: no tratar como ataque sudo, curl, gdb o editores que abren shells
   retention:
     max_events: 5000
@@ -19,6 +20,7 @@ settings:
     enabled: true
     bad_ips: []
     bad_sha256: []
+    bad_domains: []           # ej: malware.example (incluye sus subdominios)
   fim:
     enabled: true
     paths:
@@ -67,7 +69,7 @@ settings:
   ai:
     enabled: true
     provider: auto       # auto | anthropic | openai | offline
-    model: claude-sonnet-4-20250514
+    model: claude-sonnet-5-6
     endpoint: ""
   webhooks:
     enabled: false
@@ -130,6 +132,10 @@ agents:
     allowed_hosts: []
 
 lists:
+  # Comprimir, rotar registros, instalar o borrar toca muchos archivos: rutas exactas, solo en el host.
+  trusted_file_tools: [/usr/bin/gzip, /usr/bin/pigz, /usr/bin/bzip2, /usr/bin/xz, /usr/bin/zstd, /usr/bin/lz4,
+    /usr/sbin/logrotate, /usr/bin/logrotate, /usr/bin/pacman, /usr/bin/dpkg, /usr/bin/apt, /usr/bin/apt-get,
+    /usr/bin/rpm, /usr/bin/rm, /usr/bin/git, /usr/bin/rsync]
   shells:
     - sh
     - bash
@@ -467,6 +473,26 @@ rules:
     mitre: ["T1486"]
     match:
       path_contains: [".lockbit", ".wncry", ".WNCRY", ".wnry", ".ryk", ".akira", ".locky", "README_TO_DECRYPT", "HOW_TO_DECRYPT", "DECRYPT_INSTRUCTIONS", "HOW_TO_RECOVER_FILES"]
+
+  - id: ransomware_behavior
+    title: Cifrado masivo de archivos (ransomware)
+    description: Un programa sustituyo al menos 20 archivos por copias con otra extension en 10 segundos.
+    sensor: files
+    enabled: true
+    severity: critical
+    score: 97
+    action: pause
+    mitre: ["T1486"]
+
+  - id: mass_file_changes
+    title: Borrado o renombrado masivo de archivos
+    description: Un programa borro o renombro al menos 500 archivos en 10 segundos.
+    sensor: files
+    enabled: true
+    severity: medium
+    score: 55
+    action: observe
+    mitre: ["T1485"]
 
   - id: ssh_bruteforce
     title: Fuerza bruta contra SSH

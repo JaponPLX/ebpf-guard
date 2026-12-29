@@ -410,3 +410,16 @@ tbody tr.selected { background: rgba(56, 189, 248, 0.12); }
 .login-error { color: var(--critical); font-size: 0.85rem; }
 .user-chip { color: var(--muted); font-size: 0.85rem; padding: 0 8px; }
 .user-chip.hidden, #btn-logout.hidden { display: none; }
+
+.explain-box { border-left: 4px solid var(--medium); background: var(--bg-hover); border-radius: 8px; padding: 12px 14px; line-height: 1.55; display: grid; gap: 6px; }
+.explain-critical { border-color: var(--critical); }
+.explain-high { border-color: var(--high); }
+.explain-low { border-color: var(--low); }
+.explain-level { font-weight: 700; font-size: 15px; }
+.count-badge { background: var(--accent-strong); color: #fff; border-radius: 999px; padding: 1px 8px; font-size: 11px; font-family: var(--sans); white-space: nowrap; }
+.normal-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.normal-row select { background: var(--bg-card); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 6px 8px; max-width: 100%; }
+#readiness-box { display: grid; gap: 10px; justify-items: start; }
+#readiness-box p { margin: 0; }
+.ready-item { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; width: 100%; }
+.ready-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }

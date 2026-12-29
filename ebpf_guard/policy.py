@@ -1,5 +1,6 @@
 """Gestion de politicas YAML, reglas personalizadas, listas y allowlist persistente."""
 import copy
+import datetime
 import os
 import re
 import threading
@@ -13,6 +14,26 @@ from .logger import now
 DEFAULT_POLICY_PATH = Path(__file__).resolve().parent / "data" / "policy.default.yaml"
 VALID_MODES = ("observe", "dryrun", "learning", "enforce")
 _RULE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,48}$")
+
+
+# Ignorar uno de estos "siempre" silenciaria casi cualquier ataque: lo que importa es que hacen, no cuales son.
+GENERIC_PROGRAMS = {
+    "sh", "bash", "dash", "ash", "zsh", "ksh", "csh", "tcsh", "fish", "busybox", "python", "node", "nodejs",
+    "perl", "ruby", "php", "php-fpm", "java", "curl", "wget", "nc", "ncat", "socat", "env", "sudo", "su",
+}
+
+
+# "Ignorar siempre este programa" no apaga estas: son senales de malware conocido o de secuestro de archivos.
+NEVER_SILENCED = {"ioc_match", "ransomware_canary_tampered", "ransomware_behavior", "ransomware_artifacts"}
+
+
+def event_program(ev: dict) -> str:
+    """Ruta del programa que hizo la accion. En execve es lo que se ejecuta; en el resto, quien actua."""
+    if ev.get("program"):
+        return str(ev["program"])
+    if ev.get("sensor", "execve") in ("execve", "mmap_exec"):
+        return str(ev.get("fname") or "")
+    return str(ev.get("exe") or ev.get("comm") or "")
 
 
 def _deep_merge(base: dict, override: dict) -> dict:
@@ -47,6 +68,7 @@ class PolicyManager:
         with open(DEFAULT_POLICY_PATH, encoding="utf-8") as f:
             self._defaults = yaml.safe_load(f) or {}
         self._policy = copy.deepcopy(self._defaults)
+        self._snapshot: dict | None = None
         if self.policy_path and self.policy_path.exists():
             self.load()
 
@@ -58,10 +80,12 @@ class PolicyManager:
                 self._policy = _merge_missing_default_rules(_deep_merge(self._defaults, user_data), self._defaults)
             else:
                 self._policy = copy.deepcopy(self._defaults)
+            self._snapshot = None
             return copy.deepcopy(self._policy)
 
     def save(self) -> None:
         with self._lock:
+            self._snapshot = None
             if not self.policy_path:
                 return
             self.policy_path.parent.mkdir(parents=True, exist_ok=True)
@@ -73,6 +97,13 @@ class PolicyManager:
     def get_policy(self) -> dict:
         with self._lock:
             return copy.deepcopy(self._policy)
+
+    def snapshot(self) -> dict:
+        """Copia compartida de SOLO LECTURA, valida hasta el proximo cambio. Para el camino de cada evento."""
+        with self._lock:
+            if self._snapshot is None:
+                self._snapshot = copy.deepcopy(self._policy)
+            return self._snapshot
 
     def get_yaml(self) -> str:
         with self._lock:
@@ -94,6 +125,9 @@ class PolicyManager:
             raise ValueError("Los ajustes deben ser un objeto.")
         if "mode" in patch and patch["mode"] not in VALID_MODES:
             raise ValueError(f"Modo invalido: usa {', '.join(VALID_MODES)}.")
+        old = self._policy.get("settings", {})
+        if patch.get("mode") == "dryrun" and (old.get("mode") != "dryrun" or not old.get("dryrun_since")):
+            patch = {**patch, "dryrun_since": now()}
         if "enforce_scope" in patch and patch["enforce_scope"] not in ("containers", "all"):
             raise ValueError("enforce_scope invalido: usa containers o all.")
         with self._lock:
@@ -124,7 +158,7 @@ class PolicyManager:
         if severity not in ("low", "medium", "high", "critical"):
             raise ValueError("Severidad invalida.")
         sensor = payload.get("sensor", "execve")
-        if sensor not in ("execve", "openat", "connect", "priv_esc", "ptrace", "memfd", "fim", "any"):
+        if sensor not in ("execve", "openat", "connect", "priv_esc", "ptrace", "memfd", "fim", "files", "any"):
             raise ValueError("Sensor invalido.")
         action = payload.get("action", "observe")
         if action not in ("observe", "pause", "kill", "kill_tree", "isolate"):
@@ -193,15 +227,28 @@ class PolicyManager:
                     return copy.deepcopy(rule)
             return None
 
+    @staticmethod
+    def _expired(entry: dict) -> bool:
+        limit = str(entry.get("expires_at") or "")
+        return bool(limit) and limit <= now()
+
     def add_allowlist(self, entry: dict) -> dict:
-        criteria = ("rule", "parent", "exec", "container_id", "dst_ip")
+        criteria = ("rule", "parent", "exec", "container_id", "dst_ip", "program")
         wanted = {k: str(entry.get(k) or "") for k in criteria}
         wanted["rule"] = wanted["rule"] or "*"
         if wanted["rule"] == "*" and not any(wanted[k] for k in criteria[1:]):
-            raise ValueError("Una excepcion para todas las reglas necesita al menos parent, exec, container_id o dst_ip.")
+            raise ValueError("Una excepcion para todas las reglas necesita al menos parent, exec, program, container_id o dst_ip.")
+        expires_at = str(entry.get("expires_at") or "")
+        if entry.get("hours"):
+            try:
+                hours = min(max(float(entry["hours"]), 0.1), 24 * 365)
+            except (TypeError, ValueError):
+                raise ValueError("Duracion invalida.") from None
+            expires_at = (datetime.datetime.now() + datetime.timedelta(hours=hours)).isoformat(timespec="seconds")
         with self._lock:
-            for old in self._policy.get("allowlist", []):
-                if all((str(old.get(k) or "") or ("*" if k == "rule" else "")) == wanted[k] for k in criteria):
+            self._policy["allowlist"] = [e for e in self._policy.get("allowlist") or [] if not self._expired(e)]
+            for old in self._policy["allowlist"]:
+                if str(old.get("expires_at") or "") == expires_at and all((str(old.get(k) or "") or ("*" if k == "rule" else "")) == wanted[k] for k in criteria):
                     return copy.deepcopy(old)  # ya existe: no se duplica
             item = {
                 "id": entry.get("id") or uuid.uuid4().hex[:10],
@@ -210,6 +257,8 @@ class PolicyManager:
                 "exec": entry.get("exec", ""),
                 "container_id": entry.get("container_id", ""),
                 "dst_ip": entry.get("dst_ip", ""),
+                "program": wanted["program"],
+                "expires_at": expires_at,
                 "note": entry.get("note", ""),
                 "created_at": entry.get("created_at") or now(),
             }
@@ -230,6 +279,13 @@ class PolicyManager:
     def is_allowlisted(self, rule_id: str, ev: dict) -> bool:
         with self._lock:
             for entry in self._policy.get("allowlist", []):
+                if self._expired(entry):
+                    continue
+                if entry.get("program"):
+                    if entry["program"] != event_program(ev):
+                        continue
+                    if entry.get("rule", "*") == "*" and rule_id in NEVER_SILENCED:
+                        continue
                 erule = entry.get("rule") or "*"
                 if erule not in ("*", rule_id):
                     continue

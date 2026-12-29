@@ -7,6 +7,7 @@ import socket
 import struct
 import threading
 import uuid
+from collections import OrderedDict
 from typing import Callable, Iterable
 
 from ..enrichment import normalize_ip, proc_identity
@@ -31,6 +32,7 @@ BPF_PROGRAM_TEMPLATE = r"""
 #define EV_PTRACE   5
 #define EV_MEMFD    6
 #define EV_MEMEXEC  7
+#define EV_FILES    8
 
 __KERNEL_ENFORCE_DEFINE__
 
@@ -124,6 +126,31 @@ static __always_inline void bump_stat(u32 idx) {
     if (val) {
         __sync_fetch_and_add(val, 1);
     }
+}
+
+// Repetir lo mismo miles de veces (abrir un archivo, conectar a un sitio) saturaria el sensor y taparia
+// otro ataque: lo identico, del mismo proceso y en el mismo segundo, se envia una sola vez.
+#define REPEAT_NS 1000000000ULL
+struct repeat_key_t { u32 kind; u32 tgid; u32 dst_ip; u32 port; char comm[16]; u8 dst_ip6[16]; char fname[160]; };
+BPF_TABLE("lru_hash", struct repeat_key_t, u64, recent_events, 8192);
+BPF_PERCPU_ARRAY(repeat_heap, struct repeat_key_t, 1);
+
+static __always_inline int is_repeat(struct event_t *ev) {
+    u32 zero = 0;
+    struct repeat_key_t *key = repeat_heap.lookup(&zero);
+    if (!key) return 0;
+    key->kind = ev->kind;
+    key->tgid = ev->pid;
+    key->dst_ip = ev->dst_ip;
+    key->port = ev->dst_port;
+    __builtin_memcpy(key->comm, ev->comm, sizeof(key->comm));
+    __builtin_memcpy(key->dst_ip6, ev->dst_ip6, sizeof(key->dst_ip6));
+    bpf_probe_read_kernel(key->fname, sizeof(key->fname), ev->fname);
+    u64 t = bpf_ktime_get_ns();
+    u64 *last = recent_events.lookup(key);
+    if (last && t - *last < REPEAT_NS) return 1;
+    recent_events.update(key, &t);
+    return 0;
 }
 
 static __always_inline int is_sensitive_prefix(const char *p) {
@@ -241,26 +268,150 @@ TRACEPOINT_PROBE(sched, sched_process_exec) {
     return 0;
 }
 
-static __always_inline struct event_t *open_event(const char *user_path) {
+// runc abre /proc/kcore y similares con O_PATH (no permite leer) para taparlos en CADA contenedor que
+// arranca. Solo se perdona en /proc: en otras rutas ese descriptor se podria reabrir para leer.
+static __always_inline int is_masking_open(const char *p, u64 flags) {
+    return (flags & O_PATH) && p[1] == 'p' && p[2] == 'r' && p[3] == 'o' && p[4] == 'c' && p[5] == '/';
+}
+
+static __always_inline struct event_t *open_event(const char *user_path, u64 flags) {
     struct event_t *ev = new_event(EV_OPENAT);
     if (!ev) return 0;
     bpf_probe_read_user_str(&ev->fname, sizeof(ev->fname), user_path);
     if (!is_sensitive_prefix(ev->fname) && !has_ssh_dir(ev->fname)) return 0;
+    if (is_masking_open(ev->fname, flags)) return 0;
+    if (is_repeat(ev)) return 0;
+    ev->flags = (s32)flags;
     bump_stat(1);
     return ev;
 }
 
+// --- Cambios masivos de archivos (ransomware) ---
+// Se cuenta por proceso cuantos archivos sustituye por "nombre.otra_extension" en 10 s, ya sea
+// renombrando o creando la copia y borrando el original. Se comparan nombres sin carpeta.
+#define PATH_MAX_SCAN 384
+#define FILES_WINDOW_NS 10000000000ULL
+#define FILES_REPLACED_LIMIT 20
+#define FILES_MASS_LIMIT 500
+
+struct file_ops_t { u64 start; u32 replaced; u32 mass; };
+struct created_key_t { u64 hash; u32 tgid; u32 pad; };
+struct path_buf_t { u64 full; u64 stem; char path[PATH_MAX_SCAN]; };
+struct path_hash_t { u64 full; u64 stem; };
+BPF_TABLE("lru_hash", u32, struct file_ops_t, file_ops, 4096);
+BPF_TABLE("lru_hash", struct created_key_t, u8, created_files, 32768);
+BPF_PERCPU_ARRAY(path_heap, struct path_buf_t, 1);
+
+// full: huella del nombre; stem: huella sin la ultima extension (0 si no tiene).
+static __always_inline int hash_name(const char *user_path, struct path_hash_t *out) {
+    u32 zero = 0;
+    struct path_buf_t *buf = path_heap.lookup(&zero);
+    if (!buf) return 0;
+    if (bpf_probe_read_user_str(&buf->path, sizeof(buf->path), user_path) <= 0) return 0;
+    // El calculo vive en el mapa, no en registros: asi cada vuelta deja el mismo estado y el
+    // verificador del kernel no tiene que explorar todas las combinaciones.
+    buf->full = 5381;
+    buf->stem = 0;
+    for (int i = 0; i < PATH_MAX_SCAN; i++) {
+        char c = buf->path[i];
+        if (c == '\0') break;
+        if (c == '/') {
+            buf->full = 5381;
+            buf->stem = 0;
+            continue;
+        }
+        if (c == '.' && buf->full != 5381) buf->stem = buf->full;
+        buf->full = buf->full * 33 + (u8)c;
+    }
+    out->full = buf->full;
+    out->stem = buf->stem;
+    return out->full != 5381;
+}
+
+static __always_inline void count_files(void *ctx, const char *user_path, int replaced, int mass) {
+    u32 tgid = bpf_get_current_pid_tgid() >> 32;
+    u64 t = bpf_ktime_get_ns();
+    struct file_ops_t fresh = {.start = t};
+    struct file_ops_t *ops = file_ops.lookup_or_try_init(&tgid, &fresh);
+    if (!ops) return;
+    if (t - ops->start > FILES_WINDOW_NS) {
+        ops->start = t;
+        ops->replaced = 0;
+        ops->mass = 0;
+    }
+    ops->mass += mass;
+    if (replaced > 0) ops->replaced++;
+    if (replaced < 0 && ops->replaced > 0) ops->replaced--;
+    int hit_replaced = replaced > 0 && ops->replaced == FILES_REPLACED_LIMIT;
+    int hit_mass = mass && ops->mass == FILES_MASS_LIMIT;
+    if (!hit_replaced && !hit_mass) return;
+    struct event_t *ev = new_event(EV_FILES);
+    if (!ev) return;
+    bpf_probe_read_user_str(&ev->fname, sizeof(ev->fname), user_path);
+    ev->old_uid = hit_replaced;
+    ev->flags = hit_replaced ? ops->replaced : ops->mass;
+    bump_stat(1);
+    events.perf_submit(ctx, ev, sizeof(*ev));
+}
+
+static __always_inline void on_rename(void *ctx, const char *oldp, const char *newp) {
+    struct path_hash_t a = {}, b = {};
+    int replaced = 0;
+    if (hash_name(oldp, &a) && hash_name(newp, &b)) {
+        if (b.stem && b.stem == a.full) replaced = 1;         // doc.pdf -> doc.pdf.xyz
+        else if (a.stem && a.stem == b.full) replaced = -1;   // doc.pdf.tmp -> doc.pdf: guardado normal
+    }
+    count_files(ctx, newp, replaced, 1);
+}
+
+static __always_inline void on_unlink(void *ctx, const char *path) {
+    struct path_hash_t a = {};
+    int replaced = 0;
+    if (hash_name(path, &a)) {
+        struct created_key_t key = {.hash = a.full, .tgid = bpf_get_current_pid_tgid() >> 32};
+        if (created_files.lookup(&key)) {
+            created_files.delete(&key);
+            replaced = 1;
+        }
+    }
+    count_files(ctx, path, replaced, 1);
+}
+
+static __always_inline void on_create(const char *path, int flags) {
+    if (!(flags & O_CREAT)) return;
+    struct path_hash_t a = {};
+    if (!hash_name(path, &a) || !a.stem) return;
+    struct created_key_t key = {.hash = a.stem, .tgid = bpf_get_current_pid_tgid() >> 32};
+    u8 one = 1;
+    created_files.update(&key, &one);
+}
+
+#ifdef EBPF_GUARD_HAS_RENAME
+TRACEPOINT_PROBE(syscalls, sys_enter_rename) { on_rename(args, args->oldname, args->newname); return 0; }
+#endif
+#ifdef EBPF_GUARD_HAS_RENAMEAT
+TRACEPOINT_PROBE(syscalls, sys_enter_renameat) { on_rename(args, args->oldname, args->newname); return 0; }
+#endif
+TRACEPOINT_PROBE(syscalls, sys_enter_renameat2) { on_rename(args, args->oldname, args->newname); return 0; }
+#ifdef EBPF_GUARD_HAS_UNLINK
+TRACEPOINT_PROBE(syscalls, sys_enter_unlink) { on_unlink(args, args->pathname); return 0; }
+#endif
+TRACEPOINT_PROBE(syscalls, sys_enter_unlinkat) { on_unlink(args, args->pathname); return 0; }
+
 TRACEPOINT_PROBE(syscalls, sys_enter_openat) {
-    struct event_t *ev = open_event(args->filename);
+    on_create(args->filename, args->flags);
+    struct event_t *ev = open_event(args->filename, args->flags);
     if (!ev) return 0;
-    ev->flags = (s32)args->flags;
     events.perf_submit(args, ev, sizeof(*ev));
     return 0;
 }
 
 #ifdef EBPF_GUARD_HAS_OPENAT2
 TRACEPOINT_PROBE(syscalls, sys_enter_openat2) {
-    struct event_t *ev = open_event(args->filename);
+    u64 flags = 0;
+    bpf_probe_read_user(&flags, sizeof(flags), args->how);   // open_how.flags es el primer campo
+    on_create(args->filename, flags);
+    struct event_t *ev = open_event(args->filename, flags);
     if (!ev) return 0;
     events.perf_submit(args, ev, sizeof(*ev));
     return 0;
@@ -269,9 +420,9 @@ TRACEPOINT_PROBE(syscalls, sys_enter_openat2) {
 
 #ifdef EBPF_GUARD_HAS_OPEN
 TRACEPOINT_PROBE(syscalls, sys_enter_open) {
-    struct event_t *ev = open_event(args->filename);
+    on_create(args->filename, args->flags);
+    struct event_t *ev = open_event(args->filename, args->flags);
     if (!ev) return 0;
-    ev->flags = (s32)args->flags;
     events.perf_submit(args, ev, sizeof(*ev));
     return 0;
 }
@@ -295,6 +446,7 @@ TRACEPOINT_PROBE(syscalls, sys_enter_connect) {
         __builtin_memcpy(ev->dst_ip6, &sin6.sin6_addr, sizeof(ev->dst_ip6));
         ev->dst_port = ntohs(sin6.sin6_port);
     }
+    if (is_repeat(ev)) return 0;
     bump_stat(1);
     events.perf_submit(args, ev, sizeof(*ev));
     return 0;
@@ -472,25 +624,35 @@ class EbpfSensor:
         from bcc import BPF
 
         self._stop.clear()
-        optional = [n for n in ("openat2", "open") if BPF.tracepoint_exists("syscalls", f"sys_enter_{n}")]
+        optional = [n for n in ("openat2", "open", "rename", "renameat", "unlink") if BPF.tracepoint_exists("syscalls", f"sys_enter_{n}")]
         src = get_bpf_source(self.kernel_enforce, self.enforce_host, optional)
         self._bpf = BPF(text=src)
         self._populate_maps()
         my_pid = os.getpid()
+        # Ultimo programa que ejecuto cada proceso, por si termina antes de poder mirar /proc.
+        last_exec: OrderedDict[int, str] = OrderedDict()
 
         def handle(cpu, data, size) -> None:
             e = self._bpf["events"].event(data)
             if e.pid == my_pid:
                 return
-            kind_map = {1: "execve", 2: "openat", 3: "connect", 4: "priv_esc", 5: "ptrace", 6: "memfd", 7: "memfd"}
+            kind_map = {1: "execve", 2: "openat", 3: "connect", 4: "priv_esc", 5: "ptrace", 6: "memfd", 7: "memfd", 8: "files"}
             sensor = kind_map.get(int(e.kind), "execve")
             dst_ip = ""
             if sensor == "connect":
                 dst_ip = _ipv6_text(bytes(e.dst_ip6)) if int(e.family) == socket.AF_INET6 else _ipv4_from_be(int(e.dst_ip))
             start = proc_identity(int(e.pid))
-            exe = _proc_exe(int(e.pid)) if sensor in ("execve", "priv_esc", "ptrace") else ""
+            exe = _proc_exe(int(e.pid))
             dst_port = int(e.dst_port) if sensor == "connect" else 0
             fname = _decode_cstr(e.fname)
+            if sensor == "execve":
+                last_exec[int(e.pid)] = fname
+                last_exec.move_to_end(int(e.pid))
+                if len(last_exec) > 4096:
+                    last_exec.popitem(last=False)
+            elif sensor == "files" and not exe:
+                guess = last_exec.get(int(e.pid), "")
+                exe = guess if os.path.basename(guess)[:15] == _decode_cstr(e.comm) else ""
             fileless = int(e.kind) == 7
             if sensor == "execve" and (e.via_fd or _FD_PATH_RE.match(fname)):
                 # Ejecucion por descriptor. Si es memoria, el evento sched_process_exec ya lo avisa.
@@ -501,10 +663,15 @@ class EbpfSensor:
                 fname = f"setuid({e.old_uid}->{e.new_uid})"
             elif sensor == "ptrace":
                 fname = f"ptrace(req={e.flags}, target_pid={e.target_pid})"
+            elif sensor == "files":
+                sample, fname = fname, exe or _decode_cstr(e.comm)
             elif sensor == "memfd":
                 executed = int(e.kind) == 7
                 fname = fname if executed else f"memfd:{fname or 'anon'}"
 
+            args = decode_argv(bytes(e.argv)) if sensor == "execve" else ""
+            if sensor == "files":
+                args = f"{int(e.flags)} archivos en 10 s, el ultimo: {sample}"
             ev = {
                 "event_id": uuid.uuid4().hex[:12],
                 "ts": now(),
@@ -519,7 +686,8 @@ class EbpfSensor:
                 "fname": fname,
                 "exe": exe,
                 "proc_start": start,
-                "args": decode_argv(bytes(e.argv)) if sensor == "execve" else "",
+                "args": args,
+                "pattern": ("replaced" if e.old_uid else "mass") if sensor == "files" else "",
                 "fileless": fileless,
                 "memfd_created": int(e.kind) == 6,
                 "dst_ip": dst_ip,
