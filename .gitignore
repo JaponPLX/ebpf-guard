@@ -17,3 +17,6 @@ users.yaml
 informe-semanal.pdf
 alerts.jsonl.*
 blocked_ips.txt
+
+# Notas comerciales privadas
+pilotos-ebpf-guard.md
