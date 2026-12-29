@@ -94,6 +94,12 @@ def kill_process_tree(pid: int, expected_start: str = "") -> str:
         # psutil recuerda la hora de inicio y se niega a matar un PID reutilizado despues de este punto.
         if expected_start and proc_identity(pid) != expected_start:
             return "pid_reused"
+        try:
+            _send_signal(pid, signal.SIGSTOP, expected_start)  # congelado no puede lanzar mas hijos
+        except PermissionError:
+            return "kill_denied"
+        except ProcessLookupError:
+            return "exited_before_kill"
         children = parent.children(recursive=True)
         for child in children:
             if _is_safe_target(child.pid):

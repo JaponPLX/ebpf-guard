@@ -24,7 +24,10 @@ function toast(msg, kind = "info") {
   const el = document.createElement("div");
   el.className = `toast ${kind}`;
   el.textContent = msg;
-  $("toast-container").appendChild(el);
+  const box = $("toast-container");
+  box.appendChild(el);
+  // Una rafaga de alertas no debe tapar la consola: solo se ven los ultimos avisos.
+  while (box.children.length > 4) box.firstElementChild.remove();
   setTimeout(() => el.remove(), 3800);
 }
 

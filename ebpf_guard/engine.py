@@ -261,8 +261,9 @@ class GuardEngine:
                     # Ya habia terminado al analizar el evento: su PID puede ser de otro proceso.
                     action_res = "process_not_found"
                 else:
+                    # Matar solo la shell dejaria vivo lo que ya hubiera lanzado (descargas, mineros...).
                     action_res = self.responder.execute(
-                        rec,
+                        "kill_tree" if rec == "kill" and not alert["simulated"] else rec,
                         pid=alert["pid"],
                         simulated=alert["simulated"],
                         rule=alert["rule"],

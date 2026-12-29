@@ -17,7 +17,7 @@ from ebpf_guard.enrichment import enrich_event, normalize_ip, parse_cgroup_text,
 from ebpf_guard.forensics import capture_process_forensics
 from ebpf_guard.policy import PolicyManager
 from ebpf_guard.rules import RuleEngine
-from ebpf_guard.sensors.ebpf_bcc import _ipv6_text, decode_argv, get_bpf_source
+from ebpf_guard.sensors.ebpf_bcc import EbpfSensor, _ipv6_text, decode_argv, get_bpf_source
 from ebpf_guard.server.api import start_server_background
 from ebpf_guard.storage import Storage
 
@@ -130,13 +130,26 @@ class TestEnforceScope(unittest.TestCase):
     def test_scope_all_really_kills(self):
         eng = make_engine(self, mode="enforce", include_host=True, relax_user_session=False, enforce_scope="all")
         proc = spawn(self)
-        self.assertEqual(self.fire(eng, proc)["action"], "killed")
+        self.assertEqual(self.fire(eng, proc)["action"], "tree_killed")
         self.assertEqual(proc.wait(timeout=3), -9)
 
     def test_container_process_is_killed_with_default_scope(self):
         eng = make_engine(self, mode="enforce")
         proc = spawn(self)
-        self.assertEqual(self.fire(eng, proc, container=True, container_runtime="docker")["action"], "killed")
+        self.assertEqual(self.fire(eng, proc, container=True, container_runtime="docker")["action"], "tree_killed")
+
+    def test_children_of_the_shell_die_too(self):
+        eng = make_engine(self, mode="enforce")
+        proc = subprocess.Popen(["sh", "-c", "sleep 30 & echo $!; wait"], stdout=subprocess.PIPE, text=True)
+        self.addCleanup(proc.stdout.close)
+        child = int(proc.stdout.readline())
+        start = proc_identity(child)
+        self.assertEqual(self.fire(eng, proc, container=True)["action"], "tree_killed")
+        self.assertEqual(proc.wait(timeout=3), -9)
+        deadline = time.monotonic() + 3
+        while proc_identity(child) == start and proc_state(child) != "Z" and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(proc_identity(child) != start or proc_state(child) == "Z")
 
     def test_finished_process_is_never_signalled(self):
         eng = make_engine(self, mode="enforce")
@@ -335,6 +348,22 @@ class TestEbpfDecoding(unittest.TestCase):
     def test_ipv6(self):
         self.assertEqual(_ipv6_text(socket.inet_pton(socket.AF_INET6, "2001:db8::1")), "2001:db8::1")
         self.assertEqual(_ipv6_text(socket.inet_pton(socket.AF_INET6, "::ffff:1.2.3.4")), "1.2.3.4")
+
+    def test_block_lists_are_loaded_even_if_bpf_object_is_falsy(self):
+        class Table(list):
+            def __setitem__(self, key, value):
+                self.append((key, value.value))
+
+        class FakeBPF(dict):  # como bcc.BPF: len() == 0 hasta usar la primera tabla
+            def __missing__(self, name):
+                self[name] = Table()
+                return self[name]
+        sensor = EbpfSensor(lambda e: None, kernel_enforce=True, shells=["sh"], service_parents=["node"])
+        sensor._bpf = FakeBPF()
+        sensor._populate_maps()
+        self.assertEqual(len(sensor._bpf["blocked_shells"]), 1)
+        self.assertEqual({k.name for k, _ in sensor._bpf["watched_parents"]}, {b"node", b"node-MainThread"})
+        self.assertEqual([v for _, v in sensor._bpf["enforce_cfg"]], [1])
 
     def test_program_covers_all_variants(self):
         src = get_bpf_source(optional=["openat2"])

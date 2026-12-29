@@ -20,6 +20,9 @@ BPF_PROGRAM_TEMPLATE = r"""
 #include <linux/fcntl.h>
 #include <linux/nsproxy.h>
 #include <linux/pid_namespace.h>
+#include <linux/mm_types.h>
+#include <linux/fs.h>
+#include <linux/dcache.h>
 
 #define EV_EXECVE   1
 #define EV_OPENAT   2
@@ -27,6 +30,7 @@ BPF_PROGRAM_TEMPLATE = r"""
 #define EV_PRIVESC  4
 #define EV_PTRACE   5
 #define EV_MEMFD    6
+#define EV_MEMEXEC  7
 
 __KERNEL_ENFORCE_DEFINE__
 
@@ -205,6 +209,33 @@ TRACEPOINT_PROBE(syscalls, sys_enter_execveat) {
     read_argv(ev, (const char *const *)args->argv);
     ev->via_fd = ev->fname[0] == '\0';   // execveat(fd, "", ..., AT_EMPTY_PATH) = fexecve
     enforce_exec(ev);
+    bump_stat(1);
+    events.perf_submit(args, ev, sizeof(*ev));
+    return 0;
+}
+
+// Se dispara cuando el exec ya tuvo exito: el nombre del ejecutable real delata a los que viven en
+// memoria, sea cual sea la via (execve de /proc/self/fd/N, execveat, fexecve) y aunque duren un instante.
+TRACEPOINT_PROBE(sched, sched_process_exec) {
+    struct task_struct *task = (struct task_struct *)bpf_get_current_task();
+    struct mm_struct *mm = 0;
+    struct file *exe = 0;
+    struct dentry *dentry = 0;
+    const unsigned char *name = 0;
+    char buf[8] = {};
+    bpf_probe_read_kernel(&mm, sizeof(mm), &task->mm);
+    if (!mm) return 0;
+    bpf_probe_read_kernel(&exe, sizeof(exe), (void *)&mm->exe_file);
+    if (!exe) return 0;
+    bpf_probe_read_kernel(&dentry, sizeof(dentry), (void *)&exe->f_path.dentry);
+    if (!dentry) return 0;
+    bpf_probe_read_kernel(&name, sizeof(name), (void *)&dentry->d_name.name);
+    if (!name) return 0;
+    bpf_probe_read_kernel_str(&buf, sizeof(buf), name);
+    if (buf[0] != 'm' || buf[1] != 'e' || buf[2] != 'm' || buf[3] != 'f' || buf[4] != 'd' || buf[5] != ':') return 0;
+    struct event_t *ev = new_event(EV_MEMEXEC);
+    if (!ev) return 0;
+    bpf_probe_read_kernel_str(&ev->fname, sizeof(ev->fname), name);
     bump_stat(1);
     events.perf_submit(args, ev, sizeof(*ev));
     return 0;
@@ -404,7 +435,7 @@ class EbpfSensor:
         self.error: str = ""
 
     def _populate_maps(self) -> None:
-        if not self._bpf:
+        if self._bpf is None:  # no usar "not": BPF tiene __len__ y vale 0 hasta abrir la primera tabla
             return
         cfg = self._bpf["enforce_cfg"]
         cfg[ct.c_uint32(0)] = ct.c_uint64(1 if self.kernel_enforce else 0)
@@ -422,7 +453,7 @@ class EbpfSensor:
             s_map[k] = ct.c_uint8(1)
 
     def get_kernel_stats(self) -> dict:
-        if not self._bpf:
+        if self._bpf is None:
             return {"events_emitted": 0, "kernel_kills": 0, "events_lost": 0}
         try:
             cfg = self._bpf["enforce_cfg"]
@@ -451,7 +482,7 @@ class EbpfSensor:
             e = self._bpf["events"].event(data)
             if e.pid == my_pid:
                 return
-            kind_map = {1: "execve", 2: "openat", 3: "connect", 4: "priv_esc", 5: "ptrace", 6: "memfd"}
+            kind_map = {1: "execve", 2: "openat", 3: "connect", 4: "priv_esc", 5: "ptrace", 6: "memfd", 7: "memfd"}
             sensor = kind_map.get(int(e.kind), "execve")
             dst_ip = ""
             if sensor == "connect":
@@ -460,10 +491,9 @@ class EbpfSensor:
             exe = _proc_exe(int(e.pid)) if sensor in ("execve", "priv_esc", "ptrace") else ""
             dst_port = int(e.dst_port) if sensor == "connect" else 0
             fname = _decode_cstr(e.fname)
-            fileless = False
+            fileless = int(e.kind) == 7
             if sensor == "execve" and (e.via_fd or _FD_PATH_RE.match(fname)):
-                # Ejecucion por descriptor: solo el enlace exe dice si era un archivo o memoria.
-                fileless = "memfd:" in exe
+                # Ejecucion por descriptor. Si es memoria, el evento sched_process_exec ya lo avisa.
                 fname = exe or fname or "fd:desconocido"
             if sensor == "connect" and dst_ip:
                 fname = f"{dst_ip}:{dst_port}"
@@ -472,7 +502,8 @@ class EbpfSensor:
             elif sensor == "ptrace":
                 fname = f"ptrace(req={e.flags}, target_pid={e.target_pid})"
             elif sensor == "memfd":
-                fname = f"memfd:{fname or 'anon'}"
+                executed = int(e.kind) == 7
+                fname = fname if executed else f"memfd:{fname or 'anon'}"
 
             ev = {
                 "event_id": uuid.uuid4().hex[:12],
@@ -490,7 +521,7 @@ class EbpfSensor:
                 "proc_start": start,
                 "args": decode_argv(bytes(e.argv)) if sensor == "execve" else "",
                 "fileless": fileless,
-                "memfd_created": sensor == "memfd",
+                "memfd_created": int(e.kind) == 6,
                 "dst_ip": dst_ip,
                 "dst_port": dst_port,
                 "flags": int(e.flags),
