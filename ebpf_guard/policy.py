@@ -11,6 +11,7 @@ import yaml
 from .logger import now
 
 DEFAULT_POLICY_PATH = Path(__file__).resolve().parent / "data" / "policy.default.yaml"
+VALID_MODES = ("observe", "dryrun", "learning", "enforce")
 _RULE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,48}$")
 
 
@@ -89,6 +90,12 @@ class PolicyManager:
             return copy.deepcopy(self._policy)
 
     def update_settings(self, patch: dict) -> dict:
+        if not isinstance(patch, dict):
+            raise ValueError("Los ajustes deben ser un objeto.")
+        if "mode" in patch and patch["mode"] not in VALID_MODES:
+            raise ValueError(f"Modo invalido: usa {', '.join(VALID_MODES)}.")
+        if "enforce_scope" in patch and patch["enforce_scope"] not in ("containers", "all"):
+            raise ValueError("enforce_scope invalido: usa containers o all.")
         with self._lock:
             self._policy["settings"] = _deep_merge(self._policy.get("settings", {}), patch)
             self.save()
@@ -187,7 +194,15 @@ class PolicyManager:
             return None
 
     def add_allowlist(self, entry: dict) -> dict:
+        criteria = ("rule", "parent", "exec", "container_id", "dst_ip")
+        wanted = {k: str(entry.get(k) or "") for k in criteria}
+        wanted["rule"] = wanted["rule"] or "*"
+        if wanted["rule"] == "*" and not any(wanted[k] for k in criteria[1:]):
+            raise ValueError("Una excepcion para todas las reglas necesita al menos parent, exec, container_id o dst_ip.")
         with self._lock:
+            for old in self._policy.get("allowlist", []):
+                if all((str(old.get(k) or "") or ("*" if k == "rule" else "")) == wanted[k] for k in criteria):
+                    return copy.deepcopy(old)  # ya existe: no se duplica
             item = {
                 "id": entry.get("id") or uuid.uuid4().hex[:10],
                 "rule": entry.get("rule", "*"),

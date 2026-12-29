@@ -32,11 +32,13 @@ fi
 PYVER="$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
 echo "[+] Python $PYVER detectado."
 
+# --system-site-packages: BCC (sensor eBPF) solo se instala con el gestor de paquetes del sistema.
 if [ ! -d .venv ]; then
     echo "[+] Creando entorno virtual en .venv ..."
-    python3 -m venv .venv || { echo "[-] No se pudo crear el venv. En Debian/Ubuntu instala python3-venv: sudo apt install python3-venv" >&2; exit 1; }
+    python3 -m venv --system-site-packages .venv || { echo "[-] No se pudo crear el venv. En Debian/Ubuntu instala python3-venv: sudo apt install python3-venv" >&2; exit 1; }
 else
     echo "[+] Reutilizando el entorno virtual existente (.venv)."
+    sed -i 's/^include-system-site-packages = false/include-system-site-packages = true/' .venv/pyvenv.cfg
 fi
 
 VENV_PY=".venv/bin/python"

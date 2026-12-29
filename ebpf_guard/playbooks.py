@@ -34,6 +34,7 @@ class PlaybookEngine:
                     simulated=bool(alert.get("simulated")),
                     rule=rule,
                     enforce_cooldown=True,
+                    expected_start=alert.get("proc_start", ""),
                 )
                 alert["action"] = res
                 if "paused" in res:

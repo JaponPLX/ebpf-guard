@@ -87,6 +87,24 @@ dentro de `settings.webhooks`. Las alertas salen en formato CEF, que Splunk, Sen
 lo que habria hecho (`would_kill`, `would_pause`, `would_isolate`). `GET /api/dryrun` agrupa esas acciones para revisarlas.
 Si el bloqueo en kernel (`--kernel-enforce`) ya estaba cargado, sigue actuando: la consola lo avisa y hay que reiniciar el sensor.
 
+### Donde actua el modo `enforce`
+- `settings.enforce_scope: containers` (por defecto): en contenedores mata o pausa; en el **host** solo alerta y la accion queda como `host_protected`.
+  Con `all` tambien actua en el host. `host_enforce_rules` lista las reglas que actuan en el host aunque el ambito sea `containers` (por defecto, `cryptominer_process`).
+  Los limites de agentes de IA y las acciones manuales del operador siempre actuan.
+- `settings.relax_user_session: true`: en una sesion de usuario (`user.slice`: terminal, escritorio, SSH) no se alerta por `sudo`, `su` o `curl`,
+  y `gdb` o un editor que abre una shell se registran con severidad `low`. Limite: un servicio lanzado a mano desde una terminal cuenta como sesion de usuario.
+- `--kernel-enforce` respeta el mismo ambito: distingue contenedores por su espacio de PID, asi que un contenedor con `hostPID`/`--pid=host` cuenta como host
+  y una aplicacion en sandbox (Flatpak) cuenta como contenedor.
+- Antes de actuar se comprueba que el PID siga siendo el mismo proceso (`pid_reused` si no lo es). Las alertas de versiones anteriores no guardan ese dato y no permiten matar ni pausar.
+
+### Retencion
+`settings.retention`: `max_events` (5000) y `max_alerts` (100000); al superarlos se borra lo mas antiguo (se aplican al arrancar).
+`alerts.jsonl` rota a los 20 MB y conserva 5 archivos. Si necesitas guardar mas, exporta o envia las alertas a un SIEM.
+
+### Quien administra cada servidor
+Un usuario solo administra el servidor (politica, auditoria, sensores, agentes de IA) si su `--tenant` coincide con `settings.tenant`.
+Los usuarios de otros clientes solo ven y gestionan sus propias alertas e incidentes.
+
 ### Reglas nuevas
 | Amenaza | Reglas | Como detecta | Limite honesto |
 |---|---|---|---|

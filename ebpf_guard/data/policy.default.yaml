@@ -4,6 +4,13 @@ settings:
   include_host: false
   any_shell: false
   kernel_enforce: false
+  enforce_scope: containers   # containers: en el host solo se avisa | all: tambien mata/pausa en el host
+  host_enforce_rules:         # excepciones: estas reglas SI actuan en el host aunque el ambito sea containers
+    - cryptominer_process
+  relax_user_session: true    # terminal/escritorio: no tratar como ataque sudo, curl, gdb o editores que abren shells
+  retention:
+    max_events: 5000
+    max_alerts: 100000        # al superarlo se borran las alertas mas antiguas
   cooldown_seconds: 5
   playbooks:
     enabled: true
@@ -182,6 +189,32 @@ lists:
     - /run/containerd/containerd.sock
     - /var/run/secrets/kubernetes.io
     - /proc/kcore
+  # Programas cuyo trabajo legitimo es pasar a root (ruta exacta)
+  trusted_setuid:
+    - /usr/bin/sudo
+    - /usr/bin/su
+    - /usr/bin/sudo-rs
+    - /usr/bin/doas
+    - /usr/bin/pkexec
+    - /usr/bin/passwd
+    - /usr/bin/chsh
+    - /usr/bin/chfn
+    - /usr/bin/chage
+    - /usr/bin/gpasswd
+    - /usr/bin/newgrp
+    - /usr/bin/sg
+    - /usr/bin/mount
+    - /usr/bin/umount
+    - /usr/bin/fusermount
+    - /usr/bin/fusermount3
+    - /usr/bin/crontab
+    - /usr/bin/unix_chkpwd
+    - /usr/bin/newuidmap
+    - /usr/bin/newgidmap
+    - /usr/lib/polkit-1/polkit-agent-helper-1
+    - /bin/su
+    - /bin/mount
+    - /bin/umount
   temp_exec_prefixes:
     - /tmp/
     - /var/tmp/
@@ -338,6 +371,16 @@ rules:
     score: 65
     action: observe
     mitre: ["T1204", "T1059"]
+
+  - id: deleted_binary_exec
+    title: Proceso cuyo binario ya no existe en disco
+    description: El ejecutable fue borrado tras arrancar. Lo hace el malware para ocultarse, pero tambien ocurre al actualizar paquetes.
+    sensor: execve
+    enabled: true
+    severity: medium
+    score: 60
+    action: observe
+    mitre: [T1070.004]
 
   - id: cryptominer_process
     title: Proceso de mineria de criptomonedas

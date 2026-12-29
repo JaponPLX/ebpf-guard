@@ -9,6 +9,7 @@ Reglas que se verifican aqui:
   ponga en el cuerpo (agent/tenant) lo fija el servidor desde el token, y un
   agente sin tenant no puede ingerir (403).
 """
+import datetime
 import json
 import tempfile
 import unittest
@@ -21,10 +22,13 @@ from ebpf_guard.engine import GuardEngine
 from ebpf_guard.server.api import start_server_background
 from ebpf_guard.storage import NO_TENANT
 
+# Reciente siempre: los informes solo cubren los ultimos 7 dias.
+TS = (datetime.datetime.now() - datetime.timedelta(hours=1)).isoformat(timespec="seconds")
+
 
 def _alert(alert_id, tenant, agent="srv-1", severity="high"):
     return {
-        "alert_id": alert_id, "event_id": "e1", "ts": "2026-12-10T10:00:00",
+        "alert_id": alert_id, "event_id": "e1", "ts": TS,
         "rule": "web_rce", "title": "RCE", "severity": severity, "score": 80,
         "sensor": "execve", "source": "test", "pid": 100, "ppid": 1, "uid": 0,
         "parent": "nginx", "comm": "sh", "exec": "/bin/sh", "container": 0,
@@ -36,7 +40,7 @@ def _alert(alert_id, tenant, agent="srv-1", severity="high"):
 
 def _event(event_id, tenant):
     return {
-        "event_id": event_id, "ts": "2026-12-10T10:00:00", "source": "test",
+        "event_id": event_id, "ts": TS, "source": "test",
         "sensor": "execve", "pid": 100, "ppid": 1, "uid": 0, "comm": "sh",
         "pcomm": "nginx", "fname": "/bin/sh", "dst_ip": "", "dst_port": 0,
         "container": 0, "container_runtime": "host", "container_id": "",
@@ -64,13 +68,13 @@ class TestMultiTenantAPI(unittest.TestCase):
         self.engine.storage.upsert_incident({
             "incident_id": "inc-acme", "scope_key": "host:x:1", "title": "Incidente acme",
             "severity": "high", "score": 80, "status": "open",
-            "first_seen": "2026-12-10T10:00:00", "last_seen": "2026-12-10T10:00:00",
+            "first_seen": TS, "last_seen": TS,
             "alert_ids": ["a-acme-1"], "tenant": "acme",
         })
         self.engine.storage.upsert_incident({
             "incident_id": "inc-beta", "scope_key": "host:y:1", "title": "Incidente beta",
             "severity": "high", "score": 80, "status": "open",
-            "first_seen": "2026-12-10T10:00:00", "last_seen": "2026-12-10T10:00:00",
+            "first_seen": TS, "last_seen": TS,
             "alert_ids": ["a-beta-1"], "tenant": "beta",
         })
         self.auth = AuthManager(str(root / "users.yaml"))
@@ -158,7 +162,7 @@ class TestMultiTenantAPI(unittest.TestCase):
 
     def test_token_agente_solo_envia_de_su_propio_tenant(self):
         alert = {"alert_id": "z1", "rule": "r", "severity": "high",
-                 "ts": "2026-12-10T10:00:00", "agent": "malvado", "tenant": "beta", "pid": 1}
+                 "ts": TS, "agent": "malvado", "tenant": "beta", "pid": 1}
         st, data = self.req("/api/ingest", "POST", {"alert": alert}, role="agent-acme")
         self.assertEqual(st, 201)
         stored = self.engine.storage.get_alert(data["alert_id"])
@@ -166,7 +170,7 @@ class TestMultiTenantAPI(unittest.TestCase):
 
     def test_token_agente_sin_tenant_no_puede_ingerir(self):
         alert = {"alert_id": "z2", "rule": "r", "severity": "high",
-                 "ts": "2026-12-10T10:00:00", "pid": 1}
+                 "ts": TS, "pid": 1}
         st, _ = self.req("/api/ingest", "POST", {"alert": alert}, role="agent-sin-tenant")
         self.assertEqual(st, 403)
         self.assertIsNone(self.engine.storage.get_alert("ag-sin-z2"))

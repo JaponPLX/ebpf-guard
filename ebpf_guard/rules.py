@@ -1,10 +1,11 @@
 """Motor de reglas multi-sensor, reglas declarativas personalizadas, Threat Intel y matriz MITRE."""
+import ipaddress
 import os
 import re
 import uuid
 from typing import Optional
 
-from .enrichment import read_cgroup_context
+from .enrichment import normalize_ip, read_cgroup_context
 from .logger import now
 from .policy import PolicyManager
 from .threat_intel import ThreatIntelMatcher
@@ -16,6 +17,11 @@ SERVICE_PARENTS = {
     "ruby", "puma", "tomcat", "catalina", "dotnet", "mysqld", "postgres",
     "caddy", "envoy", "redis-server",
 }
+DEBUGGERS = {"gdb", "strace", "ltrace", "lldb", "lldb-server", "perf", "rr"}
+_SYSTEM_BIN_DIRS = ("/usr/bin/", "/bin/", "/usr/sbin/", "/sbin/", "/usr/lib/", "/usr/libexec/")
+_CGNAT = ipaddress.ip_network("100.64.0.0/10")
+_RFC1918 = [ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")]
+_ULA = ipaddress.ip_network("fc00::/7")
 CONTAINER_MARKERS = ("docker", "kubepods", "containerd", "crio", "libpod", "lxc")
 
 MITRE_TACTICS = [
@@ -48,6 +54,18 @@ MITRE_LABELS = {
     "T1105": "Ingress Tool Transfer",
     "T1565.001": "Stored Data Manipulation (FIM)",
 }
+
+
+_RUNTIME_NAME_RE = re.compile(r"^(python|php-fpm|php|ruby|node|nodejs|perl)(-?\d[\d.]*)?(-MainThread)?$")
+
+
+def canonical_name(name: str) -> str:
+    """Nombre comun de un interprete: node-MainThread -> node, python3.14 -> python, php-fpm8.3 -> php-fpm.
+
+    Sin esto, un servicio en Node 20+ o en un Python con version no coincidia con `service_parents`.
+    """
+    m = _RUNTIME_NAME_RE.match(name or "")
+    return m.group(1) if m else (name or "")
 
 
 def in_container(pid: int) -> Optional[bool]:
@@ -91,6 +109,8 @@ def _build_alert(rule_cfg: dict, ev: dict) -> dict:
         "recommended_action": rule_cfg.get("action", "observe"),
         "sensor": ev.get("sensor", "execve"),
         "source": ev.get("source", "ebpf"),
+        "proc_start": ev.get("proc_start", ""),
+        "user_session": bool(ev.get("user_session")),
         "pid": int(ev.get("pid", 0)),
         "ppid": int(ev.get("ppid", 0)),
         "uid": int(ev.get("uid", 0)),
@@ -156,14 +176,50 @@ class RuleEngine:
         self.intel = ThreatIntelMatcher()
 
     def _is_public_ip(self, ip: str, private_prefixes: list[str]) -> bool:
-        if not ip or ip in ("0.0.0.0", "::", "::1"):
+        try:
+            addr = ipaddress.ip_address(normalize_ip(ip))
+        except ValueError:
             return False
-        return not any(ip.startswith(prefix) for prefix in private_prefixes)
+        if addr.is_unspecified or addr.is_loopback or addr.is_link_local or addr.is_multicast:
+            return False
+        nets = [*_RFC1918, _CGNAT] if addr.version == 4 else [_ULA]
+        if any(addr in net for net in nets):
+            return False
+        return not any(str(addr).startswith(prefix) for prefix in private_prefixes)
+
+    @staticmethod
+    def _relax_for_user_session(rule_id: str, ev: dict, policy: dict) -> str:
+        """Uso normal de una persona en su sesion: "" (nada), "skip" o "low" (solo registrar).
+
+        node -> bash es un ataque en un servicio web y rutina en un editor de codigo. Lo que
+        distingue ambos casos es el cgroup (user.slice frente a system.slice), que un servicio
+        comprometido no puede cambiar sin ser root.
+        """
+        if ev.get("container") or not policy.get("settings", {}).get("relax_user_session", True):
+            return ""
+        lists = policy.get("lists", {})
+        pcomm = canonical_name(ev.get("pcomm", ""))
+        exe = str(ev.get("exe") or ev.get("fname") or "")
+        from_service = pcomm in set(lists.get("service_parents", SERVICE_PARENTS))
+        if rule_id == "privilege_escalation":
+            # su, sudo, passwd...: su trabajo es pasar a root. Se exige la ruta real, no el nombre.
+            trusted = exe in set(lists.get("trusted_setuid", []))
+            return "skip" if trusted and ev.get("user_session") and not from_service else ""
+        if not ev.get("user_session"):
+            return ""
+        if rule_id == "service_downloader_exec":
+            return "low" if from_service else "skip"
+        if rule_id == "service_spawned_shell":
+            return "low"
+        if rule_id == "ptrace_injection":
+            known = os.path.basename(exe) in DEBUGGERS and exe.startswith(_SYSTEM_BIN_DIRS)
+            return "low" if known else ""
+        return ""
 
     def _match_declarative(self, match_cfg: dict, ev: dict, private_prefixes: list[str]) -> bool:
         if match_cfg.get("container_only") and not ev.get("container"):
             return False
-        if "parent_in" in match_cfg and ev.get("pcomm") not in set(match_cfg["parent_in"]):
+        if "parent_in" in match_cfg and not {ev.get("pcomm"), canonical_name(ev.get("pcomm", ""))} & set(match_cfg["parent_in"]):
             return False
         if match_cfg.get("parent_regex") and not re.search(match_cfg["parent_regex"], ev.get("pcomm", "")):
             return False
@@ -204,9 +260,9 @@ class RuleEngine:
         in_cont = bool(ev.get("container"))
         sensor = ev.get("sensor", "execve")
         fname = ev.get("fname", "")
-        base = os.path.basename(fname)
-        pcomm = ev.get("pcomm", "")
-        comm = ev.get("comm", "")
+        base = canonical_name(os.path.basename(fname))
+        pcomm = canonical_name(ev.get("pcomm", ""))
+        comm = canonical_name(ev.get("comm", ""))
 
         shells = set(lists.get("shells", SHELLS))
         services = set(lists.get("service_parents", SERVICE_PARENTS))
@@ -271,7 +327,18 @@ class RuleEngine:
             return sensor == "ptrace" and (in_cont or include_host)
 
         if rule_id == "memfd_fileless_exec":
-            return (sensor == "memfd" or bool(ev.get("fileless"))) and (in_cont or include_host)
+            if not (in_cont or include_host):
+                return False
+            if not in_cont and comm.startswith(("runc", "crun")):
+                return False  # se re-ejecutan desde memoria al crear cada contenedor
+            if sensor == "memfd" and ev.get("memfd_created"):
+                # Crear un memfd es rutina (navegadores, systemd, runc); solo es sospechoso en
+                # interpretes, shells y herramientas de descarga. Ejecutarlo si alerta siempre.
+                return comm in shells or comm in downloaders or comm in services or comm == "perl"
+            return sensor == "memfd" or bool(ev.get("fileless"))
+
+        if rule_id == "deleted_binary_exec":
+            return sensor == "execve" and bool(ev.get("deleted")) and (in_cont or include_host)
 
         if rule_id == "fim_tampering":
             # Persistencia y canarios tienen reglas propias, mas especificas
@@ -293,7 +360,12 @@ class RuleEngine:
             if not rule_cfg.get("enabled", True) or rule_id == "baseline_drift":
                 continue
             rule_sensor = rule_cfg.get("sensor", "execve")
-            if rule_sensor not in ("any", sensor) and not (rule_sensor == "execve" and sensor == "mmap_exec"):
+            sensor_ok = (
+                rule_sensor in ("any", sensor)
+                or (rule_sensor == "execve" and sensor == "mmap_exec")
+                or (rule_sensor == "memfd" and bool(ev.get("fileless")))
+            )
+            if not sensor_ok:
                 continue
 
             if rule_id == "ioc_match":
@@ -317,6 +389,15 @@ class RuleEngine:
             )
             if not matched or self.policy_manager.is_allowlisted(rule_id, ev):
                 continue
-            alerts.append(_build_alert(rule_cfg, ev))
+            relax = self._relax_for_user_session(rule_id, ev, policy)
+            if relax == "skip":
+                continue
+            alert = _build_alert(rule_cfg, ev)
+            if relax == "low":
+                alert["severity"] = "low"
+                alert["score"] = min(alert["score"], 25)
+                alert["recommended_action"] = "observe"
+                alert["description"] += " Ocurrio en una sesion de usuario: probable uso normal."
+            alerts.append(alert)
 
         return alerts

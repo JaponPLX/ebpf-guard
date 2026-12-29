@@ -9,6 +9,8 @@ from pathlib import Path
 from .logger import now
 
 MAX_EVENTS_KEPT = 5000
+MAX_ALERTS_KEPT = 100_000
+PRUNE_EVERY = 250  # limpiar en cada insercion costaba mas que la propia insercion
 
 # Ambito de tenant que no coincide con ningun dato real: es lo que ve un
 # usuario autenticado sin tenant asignado (no ve nada).
@@ -25,6 +27,9 @@ class Storage:
             Path(db_path).parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        self.max_events = MAX_EVENTS_KEPT
+        self.max_alerts = MAX_ALERTS_KEPT
+        self._since_prune = {"events": 0, "alerts": 0}
         self._init_schema()
 
     def _init_schema(self) -> None:
@@ -151,6 +156,17 @@ class Storage:
         with self._lock:
             self._conn.close()
 
+    def _maybe_prune(self, table: str, keep: int) -> None:
+        """Borra lo mas antiguo por encima de `keep`, una vez cada PRUNE_EVERY inserciones."""
+        self._since_prune[table] += 1
+        if self._since_prune[table] < PRUNE_EVERY:
+            return
+        self._since_prune[table] = 0
+        self._conn.execute(
+            f"DELETE FROM {table} WHERE rowid <= (SELECT rowid FROM {table} ORDER BY rowid DESC LIMIT 1 OFFSET ?)",
+            (max(1, int(keep)),),
+        )
+
     def insert_event(self, ev: dict) -> None:
         with self._lock:
             self._conn.execute(
@@ -181,14 +197,7 @@ class Storage:
                     ev.get("tenant", ""),
                 ),
             )
-            self._conn.execute(
-                """
-                DELETE FROM events WHERE event_id IN (
-                    SELECT event_id FROM events ORDER BY ts DESC, rowid DESC LIMIT -1 OFFSET ?
-                )
-                """,
-                (MAX_EVENTS_KEPT,),
-            )
+            self._maybe_prune("events", self.max_events)
             self._conn.commit()
 
     def insert_alert(self, alert: dict) -> None:
@@ -230,6 +239,7 @@ class Storage:
                     alert.get("tenant", ""),
                 ),
             )
+            self._maybe_prune("alerts", self.max_alerts)
             self._conn.commit()
 
     def list_agents(self, tenant: str | None = None) -> list[dict]:
@@ -474,7 +484,7 @@ class Storage:
             self.upsert_incident(inc)
             return inc
 
-    def report_aggregates(self, since: str, include_simulated: bool = False, tenant: str | None = None) -> dict:
+    def report_aggregates(self, since: str, include_simulated: bool = False, tenant: str | None = None, include_audit: bool = True) -> dict:
         """Cifras de un periodo (ts >= since) para los informes. Con `tenant`,
         todas las cifras de alertas, eventos e incidentes son solo de ese cliente.
         La seccion de auditoria (`audit`, `audit_total`, `config_changes`,
@@ -511,6 +521,9 @@ class Storage:
                 "SELECT COUNT(*) FROM audit_log WHERE ts >= ? AND (action LIKE 'policy%' OR action LIKE 'settings%' OR action LIKE 'rule_%' OR action LIKE 'allowlist%')",
                 (since,)).fetchone()[0]
             denied = q("SELECT COUNT(*) FROM audit_log WHERE ts >= ? AND action = 'access_denied'", (since,)).fetchone()[0]
+            if not include_audit:
+                # La auditoria es de este servidor: no se ensena a clientes que no lo administran.
+                audit, audit_total, config_changes, denied = [], 0, 0, 0
             first_alert = q(f"SELECT MIN(ts) FROM alerts WHERE 1 = 1{tflt}", tuple(tp)).fetchone()[0] or ""
         return {
             "total": total, "by_severity": by_sev, "by_rule": by_rule, "by_day": by_day, "by_agent": by_agent,

@@ -26,7 +26,7 @@ def build_compliance(engine, auth=None, days: int = 30, tenant: str | None = Non
     """Evidencia del periodo. Con `tenant`, solo cifras de ese cliente."""
     days = max(1, min(int(days), 365))
     since = (datetime.datetime.now() - datetime.timedelta(days=days)).isoformat(timespec="seconds")
-    a = engine.storage.report_aggregates(since, tenant=tenant)
+    a = engine.storage.report_aggregates(since, tenant=tenant, include_audit=engine.is_local_tenant(tenant))
     pol = engine.policy.get_policy()
     st = pol.get("settings", {})
     status = engine.get_status()

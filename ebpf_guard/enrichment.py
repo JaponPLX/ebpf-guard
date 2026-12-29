@@ -1,4 +1,5 @@
 """Enriquecimiento de eventos: contenedores, Kubernetes, linea de comandos y arbol de procesos."""
+import ipaddress
 import re
 import threading
 import time
@@ -15,8 +16,45 @@ _HEX_SEG_RE = re.compile(r"/([0-9a-f]{24,64})(?:\.scope)?$")
 _K8S_POD_RE = re.compile(r"pod([0-9a-f_-]{8,})")
 
 _CACHE_LOCK = threading.Lock()
-_PID_CACHE: dict[int, tuple[float, dict]] = {}
+_PID_CACHE: dict[tuple[int, str], tuple[float, dict]] = {}
 _CACHE_TTL_S = 5.0
+
+_boot_id = ""
+
+
+def _read_boot_id() -> str:
+    global _boot_id
+    if not _boot_id:
+        try:
+            with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as f:
+                _boot_id = f.read().strip()[:8]
+        except OSError:
+            _boot_id = "noboot"
+    return _boot_id
+
+
+def proc_identity(pid: int) -> str:
+    """Identidad estable de un proceso: "<arranque>:<hora de inicio en ticks>". "" si no existe.
+
+    Linux reutiliza los PID; el par (PID, hora de inicio) no se repite dentro de un mismo arranque.
+    """
+    try:
+        with open(f"/proc/{int(pid)}/stat", encoding="utf-8", errors="replace") as f:
+            data = f.read()
+        # El nombre va entre parentesis y puede contener espacios o ')': se corta por el ultimo.
+        return f"{_read_boot_id()}:{data.rsplit(')', 1)[1].split()[19]}"
+    except (OSError, IndexError, ValueError):
+        return ""
+
+
+def normalize_ip(ip: str) -> str:
+    """IPv4 encapsulada en IPv6 (::ffff:1.2.3.4) -> IPv4 normal."""
+    try:
+        addr = ipaddress.ip_address(str(ip).split("%", 1)[0])
+    except ValueError:
+        return ip
+    mapped = getattr(addr, "ipv4_mapped", None)
+    return str(mapped or addr)
 
 
 def parse_cgroup_text(data: str) -> dict:
@@ -77,6 +115,8 @@ def parse_cgroup_text(data: str) -> dict:
         "container_id": cid,
         "k8s_pod": k8s_pod,
         "k8s_namespace": "default" if k8s_pod else "",
+        # Proceso del host dentro de una sesion de usuario (terminal, escritorio, SSH), no un servicio.
+        "user_session": not is_container and "/user.slice/" in data,
     }
 
 
@@ -124,6 +164,8 @@ def get_process_ancestry(pid: int, max_depth: int = 6) -> list[dict]:
 def enrich_event(ev: dict, use_proc: bool = True) -> dict:
     """Completa contexto de contenedor, cmdline y linaje sobre un evento normalizado."""
     out = dict(ev)
+    if out.get("dst_ip"):
+        out["dst_ip"] = normalize_ip(out["dst_ip"])
     if out.get("simulated") or not use_proc:
         out.setdefault("container", False)
         out.setdefault("container_runtime", "host")
@@ -138,11 +180,15 @@ def enrich_event(ev: dict, use_proc: bool = True) -> dict:
     pid = int(out.get("pid") or 0)
     ppid = int(out.get("ppid") or 0)
     now_ts = time.monotonic()
+    if pid > 0 and not out.get("proc_start"):
+        out["proc_start"] = proc_identity(pid)
+    # La identidad forma parte de la clave: un PID reutilizado no hereda el contexto del anterior.
+    cache_key = (pid, out.get("proc_start", ""))
 
     cached = None
     if pid > 0:
         with _CACHE_LOCK:
-            item = _PID_CACHE.get(pid)
+            item = _PID_CACHE.get(cache_key)
             if item and (now_ts - item[0]) < _CACHE_TTL_S:
                 cached = item[1]
 
@@ -158,16 +204,18 @@ def enrich_event(ev: dict, use_proc: bool = True) -> dict:
                 "k8s_pod": "",
                 "k8s_namespace": "",
             }
-        args = out.get("args") or read_proc_cmdline(pid)
         ancestry = out.get("ancestry") or get_process_ancestry(pid)
-        cached = {**ctx, "args": args, "ancestry": ancestry}
+        cached = {**ctx, "ancestry": ancestry}
         with _CACHE_LOCK:
             if len(_PID_CACHE) > 2048:
                 _PID_CACHE.clear()
-            _PID_CACHE[pid] = (now_ts, cached)
+            _PID_CACHE[cache_key] = (now_ts, cached)
 
     if cached:
         for k, v in cached.items():
             if k not in out or out[k] in ("", None, []):
                 out[k] = v
+    # Los argumentos cambian con cada execve: nunca se guardan en cache.
+    if not out.get("args"):
+        out["args"] = read_proc_cmdline(pid) if pid > 0 else ""
     return out

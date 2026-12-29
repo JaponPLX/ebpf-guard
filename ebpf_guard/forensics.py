@@ -4,6 +4,7 @@ import os
 
 import psutil
 
+from .enrichment import proc_identity
 from .logger import now
 
 
@@ -49,6 +50,11 @@ def capture_process_forensics(alert: dict) -> dict:
 
     if alert.get("simulated") or pid <= 1:
         bundle["note"] = "Evidencia reconstruida desde telemetria de laboratorio."
+        return bundle
+
+    expected = alert.get("proc_start", "")
+    if expected and proc_identity(pid) not in ("", expected):
+        bundle["note"] = "El PID pertenece ahora a otro proceso: no se captura evidencia ajena."
         return bundle
 
     try:

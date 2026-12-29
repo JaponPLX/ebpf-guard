@@ -7,6 +7,7 @@ from typing import Callable
 
 import psutil
 
+from ..enrichment import proc_identity
 from ..logger import now
 
 _SENSITIVE_FRAGMENTS = (
@@ -49,6 +50,7 @@ class ProcMonSensor:
             if pid == self._my_pid or pid <= 1:
                 return
             ctime = proc.create_time()
+            start = proc_identity(pid)
             key = (pid, ctime)
             name = proc.name()
             ppid = proc.ppid()
@@ -75,14 +77,15 @@ class ProcMonSensor:
             if key not in self._seen_procs:
                 self._seen_procs.add(key)
                 if emit:
-                    is_memfd = "memfd:" in exe or exe.endswith(" (deleted)")
-                    sensor_name = "memfd" if "memfd:" in exe else "execve"
+                    is_memfd = "memfd:" in exe
+                    sensor_name = "memfd" if is_memfd else "execve"
                     self.on_event({
                         "event_id": uuid.uuid4().hex[:12],
                         "ts": now(),
                         "source": "procmon",
                         "sensor": sensor_name,
                         "pid": pid,
+                        "proc_start": start,
                         "ppid": ppid,
                         "uid": ruid,
                         "euid": euid,
@@ -91,6 +94,7 @@ class ProcMonSensor:
                         "fname": exe,
                         "args": args,
                         "fileless": is_memfd,
+                        "deleted": exe.endswith(" (deleted)") and not is_memfd,
                         "simulated": False,
                     })
 
@@ -102,7 +106,9 @@ class ProcMonSensor:
                         "ts": now(),
                         "source": "procmon",
                         "sensor": "priv_esc",
+                        "exe": exe,
                         "pid": pid,
+                        "proc_start": start,
                         "ppid": ppid,
                         "uid": ruid,
                         "euid": euid,
@@ -129,6 +135,7 @@ class ProcMonSensor:
                                     "source": "procmon",
                                     "sensor": "openat",
                                     "pid": pid,
+                                    "proc_start": start,
                                     "ppid": ppid,
                                     "uid": ruid,
                                     "euid": euid,
@@ -161,6 +168,7 @@ class ProcMonSensor:
                             "source": "procmon",
                             "sensor": "connect",
                             "pid": pid,
+                            "proc_start": start,
                             "ppid": ppid,
                             "uid": ruid,
                             "euid": euid,
@@ -185,6 +193,7 @@ class ProcMonSensor:
             self._seen_procs = {k for k in self._seen_procs if k[0] in live_pids}
             self._seen_conns = {k for k in self._seen_conns if k[0] in live_pids}
             self._seen_files = {k for k in self._seen_files if k[0] in live_pids}
+            self._seen_privesc = {k for k in self._seen_privesc if k[0] in live_pids}
 
     def start(self) -> None:
         self._stop.clear()

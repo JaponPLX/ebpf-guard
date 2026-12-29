@@ -1,8 +1,10 @@
 """Servidor HTTP REST + Server-Sent Events (SSE) para la Consola SOC."""
+import ipaddress
 import json
 import mimetypes
 import os
 import queue
+import socket
 import threading
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -20,6 +22,29 @@ from ..storage import NO_TENANT
 from ..threat_intel import DEFAULT_BAD_IPS, DEFAULT_CMD_PATTERNS
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+MAX_BODY_BYTES = 2_000_000
+
+# Escrituras permitidas a un cliente que NO administra este servidor: solo sobre sus propios datos.
+_TENANT_WRITE_PREFIXES = ("/api/alerts/", "/api/incidents/")
+_TENANT_WRITE_PATHS = ("/api/ingest", "/api/stream-ticket")
+
+
+def _is_trusted_host(host_header: str, bound_host: str) -> bool:
+    """Acepta localhost, IPs literales y el nombre propio; rechaza dominios ajenos.
+
+    Frena el DNS rebinding: una web que apunta su dominio a 127.0.0.1 llega con Host: su-dominio.
+    """
+    try:
+        name = urllib.parse.urlsplit(f"//{host_header}").hostname or ""
+    except ValueError:
+        return False
+    if name in ("localhost", bound_host.lower(), socket.gethostname().lower()):
+        return bool(name)
+    try:
+        ipaddress.ip_address(name)
+        return True
+    except ValueError:
+        return False
 
 
 class GuardHTTPServer(ThreadingHTTPServer):
@@ -29,6 +54,7 @@ class GuardHTTPServer(ThreadingHTTPServer):
     def __init__(self, server_address, handler_cls, engine, auth_token: str = "", auth: AuthManager | None = None):
         self.engine = engine
         self.auth = auth or AuthManager(legacy_token=auth_token)
+        self.bound_host = str(server_address[0])
         super().__init__(server_address, handler_cls)
 
 
@@ -69,11 +95,49 @@ class GuardRequestHandler(BaseHTTPRequestHandler):
         tenant = user.get("tenant", "")
         return tenant if tenant else NO_TENANT
 
+    @staticmethod
+    def _int_param(qs: dict, name: str, default: int, lo: int, hi: int) -> int:
+        try:
+            return max(lo, min(hi, int(qs.get(name, [default])[0])))
+        except (TypeError, ValueError):
+            return default
+
+    def _is_local_operator(self) -> bool:
+        """El usuario administra este servidor (y no es solo un cliente de la consola central)."""
+        if not self.server.auth.enabled:
+            return True
+        user = self._user or {}
+        return user.get("name") == "admin-token" or user.get("tenant", "") == self._local_tenant()
+
+    def _check_browser_origin(self, method: str) -> bool:
+        """Impide que una web ajena abierta en el navegador use la API (CSRF y DNS rebinding)."""
+        if not self.server.auth.enabled:
+            # Sin token no hay nada mas que distinga a la consola de una pagina cualquiera.
+            host = self.headers.get("Host", "")
+            if not _is_trusted_host(host, self.server.bound_host):
+                self._send_json(403, {"error": "Cabecera Host no permitida"})
+                return False
+            origin = self.headers.get("Origin", "")
+            if origin and urllib.parse.urlsplit(origin).netloc.lower() != host.lower():
+                self._send_json(403, {"error": "Origen no permitido"})
+                return False
+            if self.headers.get("Sec-Fetch-Site", "") in ("cross-site", "same-site"):
+                self._send_json(403, {"error": "Origen no permitido"})
+                return False
+        if method != "GET" and self.headers.get("Content-Length", "0") not in ("", "0"):
+            ctype = self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+            if ctype != "application/json":
+                self._send_json(415, {"error": "Se requiere Content-Type: application/json"})
+                return False
+        return True
+
     def _authorize(self, method: str, path: str, qs: dict) -> bool:
         """Autentica y comprueba el rol. Si falla, ya envio la respuesta y devuelve False."""
         self._user = None
         if not path.startswith("/api/"):
             return True
+        if not self._check_browser_origin(method):
+            return False
         auth = self.server.auth
         if not auth.enabled:
             self._user = {"name": "operator", "role": "admin"}  # modo abierto (solo loopback)
@@ -106,6 +170,16 @@ class GuardRequestHandler(BaseHTTPRequestHandler):
             self._send_json(403, {"error": f"Permiso insuficiente: se requiere rol {need}"})
             return False
         self._user = user
+        if not self._is_local_operator():
+            own_data = path in _TENANT_WRITE_PATHS or (
+                path.startswith(_TENANT_WRITE_PREFIXES) and not path.endswith("/allowlist")
+            )
+            if (method != "GET" and not own_data) or path in ("/api/audit", "/api/policy"):
+                self.engine.storage.add_audit(user["name"], "access_denied", path, f"{method} requiere administrar este servidor")
+                self._send_json(403, {"error": (
+                    "Tu usuario pertenece a otro cliente y no administra este servidor "
+                    "(settings.tenant debe coincidir con el tenant del usuario)")})
+                return False
         return True
 
     def _send_bytes(self, status: int, content_type: str, data: bytes, extra_headers: dict | None = None) -> None:
@@ -114,6 +188,12 @@ class GuardRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        if status >= 400 and self.command != "GET":
+            # Puede quedar cuerpo sin leer; reutilizar la conexion lo tomaria por otra peticion.
+            self.send_header("Connection", "close")
+            self.close_connection = True
         if extra_headers:
             for k, v in extra_headers.items():
                 self.send_header(k, v)
@@ -128,7 +208,9 @@ class GuardRequestHandler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0") or 0)
         if length <= 0:
             return {}
-        raw = self.rfile.read(min(length, 2_000_000))
+        if length > MAX_BODY_BYTES:
+            raise ValueError("Cuerpo demasiado grande.")
+        raw = self.rfile.read(length)
         if not raw:
             return {}
         data = json.loads(raw.decode("utf-8"))
@@ -138,7 +220,7 @@ class GuardRequestHandler(BaseHTTPRequestHandler):
 
     def _serve_static(self, rel_path: str) -> None:
         target = (STATIC_DIR / rel_path.lstrip("/")).resolve()
-        if not str(target).startswith(str(STATIC_DIR.resolve())) or not target.is_file():
+        if not target.is_relative_to(STATIC_DIR.resolve()) or not target.is_file():
             self._send_json(404, {"error": "Archivo no encontrado"})
             return
         mime, _ = mimetypes.guess_type(str(target))
@@ -263,12 +345,15 @@ class GuardRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"tactics": compute_mitre_matrix(pol, alerts)})
             return
         if path == "/api/fim":
-            self._send_json(200, self.engine.fim.get_status())
+            fim = self.engine.fim.get_status()
+            if not self._is_local_operator():
+                fim = {k: ([] if isinstance(v, list) else {} if isinstance(v, dict) else v) for k, v in fim.items()}
+            self._send_json(200, fim)
             return
         if path == "/api/intel":
             cfg = self.engine.policy.get_policy().get("settings", {}).get("threat_intel", {})
             self._send_json(200, {
-                "config": cfg,
+                "config": cfg if self._is_local_operator() else {},
                 "default_ips": DEFAULT_BAD_IPS,
                 "default_patterns": [
                     {"id": p["id"], "reason": p["reason"], "severity": p["severity"], "mitre": p["mitre"]}
@@ -277,7 +362,7 @@ class GuardRequestHandler(BaseHTTPRequestHandler):
             })
             return
         if path == "/api/incidents":
-            limit = int(qs.get("limit", ["50"])[0])
+            limit = self._int_param(qs, "limit", 50, 1, 2000)
             self._send_json(200, {"items": self.engine.storage.list_incidents(limit=limit, tenant=self._tenant_scope())})
             return
         if path.startswith("/api/incidents/"):
@@ -301,7 +386,7 @@ class GuardRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"incident": inc, "alerts": alerts})
             return
         if path == "/api/events":
-            limit = int(qs.get("limit", ["120"])[0])
+            limit = self._int_param(qs, "limit", 120, 1, 2000)
             sensor_f = qs.get("sensor", [""])[0]
             cont_only = qs.get("container_only", ["0"])[0] in ("1", "true")
             search = qs.get("search", [""])[0]
@@ -313,7 +398,7 @@ class GuardRequestHandler(BaseHTTPRequestHandler):
             })
             return
         if path == "/api/alerts":
-            limit = int(qs.get("limit", ["120"])[0])
+            limit = self._int_param(qs, "limit", 120, 1, 2000)
             severity = qs.get("severity", [""])[0]
             status = qs.get("status", [""])[0]
             rule = qs.get("rule", [""])[0]
@@ -330,7 +415,7 @@ class GuardRequestHandler(BaseHTTPRequestHandler):
             return
         if path in ("/api/report", "/api/compliance"):
             fmt = qs.get("format", ["html"])[0]
-            days = int(qs.get("days", ["7" if path == "/api/report" else "30"])[0])
+            days = self._int_param(qs, "days", 7 if path == "/api/report" else 30, 1, 365)
             if fmt == "pdf" and path == "/api/report":
                 from ..weekly_pdf import build_weekly_pdf
                 import tempfile
@@ -378,12 +463,12 @@ class GuardRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/ai-agents":
-            self._send_json(200, {"items": self.engine.list_ai_agents()})
+            self._send_json(200, {"items": self.engine.list_ai_agents() if self._is_local_operator() else []})
             return
 
         if path.startswith("/api/ai-agents/"):
             agent_id = path.split("/")[3] if len(path.split("/")) > 3 else ""
-            profile = self.engine.agent_profile(agent_id)
+            profile = self.engine.agent_profile(agent_id) if self._is_local_operator() else None
             if profile is None:
                 self._send_json(404, {"error": f"Sin perfil aprendido para '{agent_id}'"})
                 return
@@ -408,10 +493,10 @@ class GuardRequestHandler(BaseHTTPRequestHandler):
             })
             return
         if path == "/api/baselines":
-            self._send_json(200, {"items": self.engine.storage.list_baselines()})
+            self._send_json(200, {"items": self.engine.storage.list_baselines() if self._is_local_operator() else []})
             return
         if path == "/api/audit":
-            limit = int(qs.get("limit", ["100"])[0])
+            limit = self._int_param(qs, "limit", 100, 1, 2000)
             self._send_json(200, {"items": self.engine.storage.list_audit(limit=limit)})
             return
         if path == "/api/scenarios":
@@ -447,7 +532,8 @@ class GuardRequestHandler(BaseHTTPRequestHandler):
         path = parsed.path
         qs = urllib.parse.parse_qs(parsed.query)
         if path == "/api/login":
-            self._handle_login()
+            if self._check_browser_origin("POST"):
+                self._handle_login()
             return
         if not self._authorize("POST", path, qs):
             return
@@ -560,7 +646,11 @@ class GuardRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/allowlist":
-            entry = self.engine.policy.add_allowlist(body)
+            try:
+                entry = self.engine.policy.add_allowlist(body)
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
             self.engine.storage.add_audit(self.actor, "allowlist_add", entry["id"], entry.get("exec", ""))
             self.engine._publish("policy_updated", self.engine.policy.get_policy())
             self._send_json(201, entry)
@@ -635,8 +725,11 @@ class GuardRequestHandler(BaseHTTPRequestHandler):
                     return
                 try:
                     updated = self.engine.contain_alert(alert_id, act, actor=self.actor)
-                except ValueError:
-                    self._send_json(409, {"error": "Alerta remota: ejecuta la accion en el servidor de origen"})
+                except ValueError as exc:
+                    self._send_json(409, {"error": (
+                        "No se puede comprobar que el PID siga siendo el mismo proceso (alerta antigua o proceso terminado)"
+                        if str(exc) == "identity_unknown"
+                        else "Alerta remota: ejecuta la accion en el servidor de origen")})
                     return
                 if not updated:
                     self._send_json(404, {"error": "Alerta no encontrada"})
@@ -704,7 +797,11 @@ class GuardRequestHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": f"JSON invalido: {exc}"})
             return
 
-        settings = self.engine.policy.update_settings(body)
+        try:
+            settings = self.engine.policy.update_settings(body)
+        except ValueError as exc:
+            self._send_json(400, {"error": str(exc)})
+            return
         self.engine.storage.add_audit(self.actor, "settings_update", "settings", json.dumps(body))
         status = self.engine.get_status()
         self.engine._publish("status", status)

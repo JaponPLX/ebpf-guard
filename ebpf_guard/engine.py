@@ -15,7 +15,7 @@ from .baseline import BaselineProfiler
 from .central import CentralForwarder, default_agent_name
 from .correlation import CorrelationEngine
 from .doctor import run_diagnostics
-from .enrichment import enrich_event
+from .enrichment import enrich_event, proc_identity
 from .fim import FileIntegrityMonitor
 from .forensics import capture_process_forensics
 from .integrations import WebhookNotifier
@@ -55,6 +55,9 @@ class GuardEngine:
         self._paused_agents: set[str] = set()
 
         pol = self.policy.get_policy()
+        retention = pol.get("settings", {}).get("retention", {}) or {}
+        self.storage.max_events = max(100, int(retention.get("max_events", self.storage.max_events)))
+        self.storage.max_alerts = max(100, int(retention.get("max_alerts", self.storage.max_alerts)))
         cooldown = int(pol.get("settings", {}).get("cooldown_seconds", 5))
         self.responder = ResponseController(cooldown_seconds=cooldown)
 
@@ -143,6 +146,8 @@ class GuardEngine:
                         continue
                 elif event_type == "status":
                     out = {"type": event_type, "data": {**data, "stats": self.storage.get_stats(tenant=tenant)}}
+                    if not self.is_local_tenant(tenant):
+                        out["data"].update(blocked_ips=[], ai_agents=[])
                 elif event_type in ("policy_updated",):
                     continue
                 else:
@@ -170,6 +175,15 @@ class GuardEngine:
         updated = self.storage.update_alert_triage(alert["alert_id"], result)
         if updated:
             self._publish("triage", {"alert_id": alert["alert_id"], "triage": result, "alert": updated})
+
+    @staticmethod
+    def _host_protected(alert: dict, settings: dict) -> bool:
+        """True si la respuesta automatica no debe tocar este proceso por correr en el host."""
+        if alert.get("container") or alert.get("simulated") or settings.get("enforce_scope", "containers") == "all":
+            return False
+        rule = str(alert.get("rule", ""))
+        # Los limites de un agente de IA los declara el usuario para ese agente concreto.
+        return not rule.startswith("agent_guardrail_") and rule not in (settings.get("host_enforce_rules") or [])
 
     def process_event(self, raw_event: dict) -> dict:
         """Normaliza, enriquece, evalua reglas/IOC/baseline, correlaciona incidentes y ejecuta playbooks."""
@@ -233,17 +247,28 @@ class GuardEngine:
             if mode == "dryrun" and alert.get("action") == "observed":
                 # Simulacro: no se toca ningun proceso; se anota lo que SE HABRIA hecho.
                 rec = alert.get("recommended_action", "observe")
-                if rec not in ("observe", "", None):
+                if rec not in ("observe", "", None) and self._host_protected(alert, policy_data.get("settings", {})):
+                    alert["action"] = "host_protected"
+                elif rec not in ("observe", "", None):
                     alert["action"] = f"would_{rec}"
             elif mode == "enforce" and alert.get("action") == "observed":
                 rec = alert.get("recommended_action", "observe")
-                action_res = self.responder.execute(
-                    rec,
-                    pid=alert["pid"],
-                    simulated=alert["simulated"],
-                    rule=alert["rule"],
-                    enforce_cooldown=True,
-                )
+                if rec in ("observe", "", None):
+                    action_res = "observed"
+                elif self._host_protected(alert, policy_data.get("settings", {})):
+                    action_res = "host_protected"
+                elif not alert["simulated"] and not alert.get("proc_start"):
+                    # Ya habia terminado al analizar el evento: su PID puede ser de otro proceso.
+                    action_res = "process_not_found"
+                else:
+                    action_res = self.responder.execute(
+                        rec,
+                        pid=alert["pid"],
+                        simulated=alert["simulated"],
+                        rule=alert["rule"],
+                        enforce_cooldown=True,
+                        expected_start=alert.get("proc_start", ""),
+                    )
                 alert["action"] = action_res
                 if action_res in ("killed", "tree_killed", "paused", "isolated", "simulated_killed", "simulated_paused", "simulated_isolated"):
                     alert["status"] = "contained"
@@ -261,7 +286,8 @@ class GuardEngine:
                 )
 
             self._publish("alert", alert)
-            self.ai_worker.enqueue(alert)
+            if alert.get("severity") != "low":
+                self.ai_worker.enqueue(alert)  # el uso rutinario no gasta llamadas a la IA
             self.webhooks.enqueue(alert)
             self.central.enqueue(alert)
 
@@ -298,12 +324,18 @@ class GuardEngine:
         if alert.get("remote"):
             # El pid pertenece a OTRO servidor: actuar aqui mataria un proceso ajeno e inocente.
             raise ValueError("remote_alert")
+        if not alert.get("simulated") and not alert.get("proc_start") and action_name != "unisolate":
+            # Alerta sin hora de inicio (version anterior o proceso ya terminado): no se puede
+            # demostrar que el PID siga siendo el mismo proceso, asi que no se toca.
+            self.storage.add_audit(actor, f"response:{action_name}", alert_id, f"pid={alert.get('pid')} -> identity_unknown")
+            raise ValueError("identity_unknown")
         res = self.responder.execute(
             action_name,
             pid=int(alert.get("pid", 0)),
             simulated=bool(alert.get("simulated")),
             rule=alert.get("rule", ""),
             enforce_cooldown=False,
+            expected_start=alert.get("proc_start", ""),
         )
         new_status = alert.get("status", "open")
         if res in ("killed", "tree_killed", "paused", "isolated", "simulated_killed", "simulated_tree_killed", "simulated_paused", "simulated_isolated"):
@@ -420,7 +452,8 @@ class GuardEngine:
         pids = ai_agents.find_agent_pids(cfg)
         results: dict[int, str] = {}
         for pid in pids:
-            res = self.responder.execute(action, pid=pid, simulated=False, rule=f"agent_{action}", enforce_cooldown=False)
+            start = proc_identity(pid)
+            res = self.responder.execute(action, pid=pid, simulated=False, rule=f"agent_{action}", enforce_cooldown=False, expected_start=start)
             results[pid] = res
             self.storage.add_audit(actor, f"agent_{action}", agent_id, f"pid={pid} -> {res}")
         if action in ("pause", "isolate"):
@@ -482,6 +515,7 @@ class GuardEngine:
                     sensor = EbpfSensor(
                         on_event=self.process_event,
                         kernel_enforce=kernel_enforce,
+                        enforce_host=settings.get("enforce_scope") == "all",
                         shells=lists.get("shells", ()),
                         service_parents=lists.get("service_parents", ()),
                     )
@@ -489,6 +523,7 @@ class GuardEngine:
                     self._active_sensor = sensor
                     self._backend_name = "ebpf"
                 except Exception as exc:
+                    self._kernel_enforce_active = False
                     self._backend_error = f"eBPF no disponible ({type(exc).__name__}: {exc}); usando ProcMon."
                     target = "procmon"
 
@@ -539,9 +574,14 @@ class GuardEngine:
         self.feeds.stop()
         self.storage.close()
 
+    def is_local_tenant(self, tenant: str | None) -> bool:
+        """True si ese ambito administra ESTE servidor (None = sin filtro)."""
+        return tenant is None or tenant == self.policy.get_policy().get("settings", {}).get("tenant", "")
+
     def get_status(self, tenant: str | None = None) -> dict:
         pol = self.policy.get_policy()
         settings = pol.get("settings", {})
+        local = self.is_local_tenant(tenant)
         kernel_stats = (
             self._active_sensor.get_kernel_stats()
             if self._backend_name == "ebpf" and hasattr(self._active_sensor, "get_kernel_stats")
@@ -558,8 +598,9 @@ class GuardEngine:
             "simulator_auto": self.simulator.auto_running,
             "fim_running": self.fim.running,
             "auth_watch_running": self.authwatch.running,
-            "blocked_ips": self.ip_blocker.blocked_ips(),
+            "blocked_ips": self.ip_blocker.blocked_ips() if local else [],
             "mode": settings.get("mode", "observe"),
+            "enforce_scope": settings.get("enforce_scope", "containers"),
             "include_host": bool(settings.get("include_host", False)),
             "any_shell": bool(settings.get("any_shell", False)),
             "kernel_enforce": bool(settings.get("kernel_enforce", False)),
@@ -567,7 +608,7 @@ class GuardEngine:
             "ai_enabled": bool(settings.get("ai", {}).get("enabled", True)),
             "ai_agents": [
                 {"id": a["id"], "learning_mode": a["learning_mode"], "paused": a["paused"], "samples": a["samples"]}
-                for a in self.list_ai_agents()
+                for a in (self.list_ai_agents() if local else [])
             ],
             "kernel_stats": kernel_stats,
             "stats": self.storage.get_stats(tenant=tenant),

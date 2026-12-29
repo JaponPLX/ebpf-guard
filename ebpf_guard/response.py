@@ -8,17 +8,50 @@ import time
 
 import psutil
 
+from .enrichment import proc_identity
+
 
 def _is_safe_target(pid: int) -> bool:
     return pid > 1 and pid != os.getpid()
 
 
-def kill_process(pid: int) -> str:
+class PidReused(Exception):
+    """El PID pertenece ahora a otro proceso distinto del que genero la alerta."""
+
+
+def _send_signal(pid: int, sig: int, expected_start: str = "") -> None:
+    """Envia una senal solo si el PID sigue siendo el mismo proceso.
+
+    pidfd fija el proceso antes de comprobar su identidad, asi que no puede cambiar entre medias.
+    """
+    try:
+        fd = os.pidfd_open(pid)
+    except (AttributeError, OSError) as exc:
+        if isinstance(exc, (ProcessLookupError, PermissionError)):
+            raise
+        fd = -1  # kernel < 5.3: sin pidfd
+    try:
+        if expected_start:
+            current = proc_identity(pid)
+            if not current:
+                raise ProcessLookupError(pid)
+            if current != expected_start:
+                raise PidReused(pid)
+        if fd >= 0:
+            signal.pidfd_send_signal(fd, sig)
+        else:
+            os.kill(pid, sig)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def kill_process(pid: int, expected_start: str = "") -> str:
     """Termina un proceso con SIGKILL."""
     if not _is_safe_target(pid):
         return "protected_pid"
     try:
-        os.kill(pid, signal.SIGKILL)
+        _send_signal(pid, signal.SIGKILL, expected_start)
         return "killed"
     except ProcessLookupError:
         return "exited_before_kill"
@@ -26,12 +59,12 @@ def kill_process(pid: int) -> str:
         return "kill_denied"
 
 
-def pause_process(pid: int) -> str:
+def pause_process(pid: int, expected_start: str = "") -> str:
     """Congela un proceso con SIGSTOP (cuarentena sin perder evidencia en memoria)."""
     if not _is_safe_target(pid):
         return "protected_pid"
     try:
-        os.kill(pid, signal.SIGSTOP)
+        _send_signal(pid, signal.SIGSTOP, expected_start)
         return "paused"
     except ProcessLookupError:
         return "process_not_found"
@@ -39,12 +72,12 @@ def pause_process(pid: int) -> str:
         return "pause_denied"
 
 
-def resume_process(pid: int) -> str:
+def resume_process(pid: int, expected_start: str = "") -> str:
     """Reanuda un proceso congelado con SIGCONT."""
     if not _is_safe_target(pid):
         return "protected_pid"
     try:
-        os.kill(pid, signal.SIGCONT)
+        _send_signal(pid, signal.SIGCONT, expected_start)
         return "resumed"
     except ProcessLookupError:
         return "process_not_found"
@@ -52,12 +85,15 @@ def resume_process(pid: int) -> str:
         return "resume_denied"
 
 
-def kill_process_tree(pid: int) -> str:
+def kill_process_tree(pid: int, expected_start: str = "") -> str:
     """Termina el arbol completo de procesos hijos y luego el proceso objetivo."""
     if not _is_safe_target(pid):
         return "protected_pid"
     try:
         parent = psutil.Process(pid)
+        # psutil recuerda la hora de inicio y se niega a matar un PID reutilizado despues de este punto.
+        if expected_start and proc_identity(pid) != expected_start:
+            return "pid_reused"
         children = parent.children(recursive=True)
         for child in children:
             if _is_safe_target(child.pid):
@@ -165,6 +201,8 @@ def unisolate_network(pid: int) -> str:
         target = _netns_id(pid)
     except OSError:
         target = ""
+    if ns_link and target != ns_link:
+        target = ""  # el PID original murio y ahora es otro proceso: se busca por su red
     if not target:
         pid = _find_pid_in_netns(ns_link) if ns_link else 0
         if not pid:
@@ -209,7 +247,7 @@ class ResponseController:
                 self._last_actions.clear()
             return False
 
-    def execute(self, action_name: str, pid: int, simulated: bool = False, rule: str = "", enforce_cooldown: bool = False) -> str:
+    def execute(self, action_name: str, pid: int, simulated: bool = False, rule: str = "", enforce_cooldown: bool = False, expected_start: str = "") -> str:
         """Ejecuta kill, kill_tree, pause, resume u observe con validaciones de seguridad."""
         if action_name in ("observe", "", None):
             return "observed"
@@ -227,15 +265,22 @@ class ResponseController:
             }
             return mapping.get(action_name, "observed")
 
-        if action_name == "kill":
-            return kill_process(pid)
-        if action_name == "kill_tree":
-            return kill_process_tree(pid)
-        if action_name == "pause":
-            return pause_process(pid)
-        if action_name == "resume":
-            return resume_process(pid)
+        signal_actions = {
+            "kill": kill_process,
+            "kill_tree": kill_process_tree,
+            "pause": pause_process,
+            "resume": resume_process,
+        }
+        if action_name in signal_actions:
+            try:
+                return signal_actions[action_name](pid, expected_start)
+            except PidReused:
+                return "pid_reused"
         if action_name == "isolate":
+            if expected_start:
+                current = proc_identity(pid)
+                if current != expected_start:
+                    return "pid_reused" if current else "process_not_found"
             return isolate_network(pid)
         if action_name == "unisolate":
             return unisolate_network(pid)

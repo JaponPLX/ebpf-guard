@@ -33,7 +33,8 @@ def build_report(engine, days: int = 7, include_simulated: bool = False, tenant:
     days = max(1, min(int(days), 365))
     since_dt = datetime.datetime.now() - datetime.timedelta(days=days)
     since = since_dt.isoformat(timespec="seconds")
-    agg = engine.storage.report_aggregates(since, include_simulated=include_simulated, tenant=tenant)
+    agg = engine.storage.report_aggregates(since, include_simulated=include_simulated, tenant=tenant,
+                                           include_audit=engine.is_local_tenant(tenant))
     pol = engine.policy.get_policy()
     settings = pol.get("settings", {})
     status = engine.get_status(tenant=tenant)
