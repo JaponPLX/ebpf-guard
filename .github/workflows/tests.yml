@@ -15,8 +15,8 @@ jobs:
       matrix:
         python: ["3.10", "3.12", "3.14"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python }}
       - run: pip install -e ".[pdf]"
@@ -26,7 +26,7 @@ jobs:
     # Carga el sensor en un kernel real y mide que no pierda eventos.
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: |
           sudo apt-get update
           sudo apt-get install -y python3-bpfcc python3-yaml python3-psutil python3-rich "linux-headers-$(uname -r)"
@@ -35,7 +35,7 @@ jobs:
   paquete:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: sudo apt-get update && sudo apt-get install -y python3-yaml
       - run: packaging/build.sh deb
       - run: |

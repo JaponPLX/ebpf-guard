@@ -511,6 +511,11 @@ TRACEPOINT_PROBE(syscalls, sys_enter_memfd_create) {
 """
 
 
+# Las cabeceras de los kernels recientes incrustan estructuras con nombre y se compilan con esta opcion;
+# las versiones de BCC anteriores (Ubuntu, Debian) no la activan y el sensor no compilaba.
+BPF_CFLAGS = ["-fms-extensions", "-Wno-microsoft-anon-tag"]
+
+
 def get_bpf_source(kernel_enforce: bool = False, enforce_host: bool = False, optional: Iterable[str] = ()) -> str:
     """Codigo C del sensor. `optional`: syscalls que no existen en todos los kernels (openat2, open)."""
     defines = [f"#define EBPF_GUARD_HAS_{name.upper()} 1" for name in optional]
@@ -626,7 +631,7 @@ class EbpfSensor:
         self._stop.clear()
         optional = [n for n in ("openat2", "open", "rename", "renameat", "unlink") if BPF.tracepoint_exists("syscalls", f"sys_enter_{n}")]
         src = get_bpf_source(self.kernel_enforce, self.enforce_host, optional)
-        self._bpf = BPF(text=src)
+        self._bpf = BPF(text=src, cflags=BPF_CFLAGS)
         self._populate_maps()
         my_pid = os.getpid()
         # Ultimo programa que ejecuto cada proceso, por si termina antes de poder mirar /proc.
